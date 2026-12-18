@@ -13,16 +13,22 @@ import (
 	"fmt"
 	"internal/abi"
 	"internal/buildcfg"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode"
 )
 
 var _ = fmt.Print
 
 type deadcodePass struct {
-	ctxt *Link
-	ldr  *loader.Loader
-	wq   heap // work queue, using min-heap for better locality
+	ctxt    *Link
+	ldr     *loader.Loader
+	wq      heap         // work queue, using min-heap when visit order matters
+	stack   []loader.Sym // fast LIFO work queue when visit order does not affect output
+	useHeap bool
 
 	ifaceMethod        map[methodsig]bool // methods called from reached interface call sites
 	genericIfaceMethod map[string]bool    // names of methods called from reached generic interface call sites
@@ -30,13 +36,18 @@ type deadcodePass struct {
 	reflectSeen        bool               // whether we have seen a reflect method call
 	dynlink            bool
 
-	methodsigstmp []methodsig // scratch buffer for decoding method signatures
-	pkginits      []loader.Sym
-	mapinitnoop   loader.Sym
+	methodsigstmp    []methodsig // scratch buffer for decoding method signatures
+	pkginits         []loader.Sym
+	mapinitnoop      loader.Sym
+	visitedWithIface []uint32 // atomic bitmap ensuring each UsedInIface type is visited with usedInIface once
 }
 
 func (d *deadcodePass) init() {
 	d.ldr.InitReachable()
+	d.useHeap = buildcfg.Experiment.FieldTrack || *flagDumpDep
+	if !d.useHeap {
+		d.stack = make([]loader.Sym, 0, 4096)
+	}
 	d.ifaceMethod = make(map[methodsig]bool)
 	d.genericIfaceMethod = make(map[string]bool)
 	if buildcfg.Experiment.FieldTrack {
@@ -90,7 +101,7 @@ func (d *deadcodePass) init() {
 		exportsIdx := d.ldr.Lookup("go:plugin.exports", 0)
 		if exportsIdx != 0 {
 			relocs := d.ldr.Relocs(exportsIdx)
-			for i := 0; i < relocs.Count(); i++ {
+			for i := 0; uint(i) < uint(relocs.Count()); i++ {
 				d.mark(relocs.At(i).Sym(), 0)
 			}
 		}
@@ -134,16 +145,40 @@ func (d *deadcodePass) init() {
 }
 
 func (d *deadcodePass) flood() {
+	if !d.useHeap && d.ctxt.Debugvlog <= 1 && runtime.GOMAXPROCS(0) > 1 {
+		d.floodParallel()
+		return
+	}
 	var methods []methodref
-	for !d.wq.empty() {
-		symIdx := d.wq.pop()
+	var auxSyms []loader.Sym
+	ldr := d.ldr
+	checkWeak := d.ctxt.linkShared || d.ctxt.canUsePlugins
+	for {
+		var symIdx loader.Sym
+		if d.useHeap {
+			if d.wq.empty() {
+				break
+			}
+			symIdx = d.wq.pop()
+		} else {
+			n := len(d.stack)
+			if n == 0 {
+				break
+			}
+			symIdx = d.stack[n-1]
+			d.stack = d.stack[:n-1]
+		}
+
+		flag, flag2, isExt, relocs, auxSymsOut := ldr.DeadcodeSymInfo(symIdx, auxSyms)
+		auxSyms = auxSymsOut
 
 		// Methods may be called via reflection. Give up on static analysis,
 		// and mark all exported methods of all reachable types as reachable.
-		d.reflectSeen = d.reflectSeen || d.ldr.IsReflectMethod(symIdx)
+		if flag&goobj.SymFlagReflectMethod != 0 {
+			d.reflectSeen = true
+		}
 
-		isgotype := d.ldr.IsGoType(symIdx)
-		relocs := d.ldr.Relocs(symIdx)
+		isgotype := flag&goobj.SymFlagGoType != 0
 		var usedInIface bool
 
 		if isgotype {
@@ -159,23 +194,17 @@ func (d *deadcodePass) flood() {
 		for i := 0; i < relocs.Count(); i++ {
 			r := relocs.At(i)
 			if r.Weak() {
+				if !checkWeak {
+					continue
+				}
 				convertWeakToStrong := false
-				// When build with "-linkshared", we can't tell if the
-				// interface method in itab will be used or not.
-				// Ignore the weak attribute.
-				if d.ctxt.linkShared && d.ldr.IsItab(symIdx) {
+				if d.ctxt.linkShared && flag2&goobj.SymFlagItab != 0 {
 					convertWeakToStrong = true
 				}
-				// If the program uses plugins, we can no longer treat
-				// relocs from pkg init functions to outlined map init
-				// fragments as weak, since doing so can cause package
-				// init clashes between the main program and the
-				// plugin. See #62430 for more details.
 				if d.ctxt.canUsePlugins && r.Type().IsDirectCall() {
 					convertWeakToStrong = true
 				}
 				if !convertWeakToStrong {
-					// skip this reloc
 					continue
 				}
 			}
@@ -192,7 +221,10 @@ func (d *deadcodePass) flood() {
 					// reflect.Type.Method(i).Type.In(j). We need to traverse
 					// its child types with UsedInIface set. (See also the
 					// comment below.)
-					rs := r.Sym()
+					rs := r.FastSym()
+					if rs == 0 {
+						rs = r.Sym()
+					}
 					if !d.ldr.AttrUsedInIface(rs) {
 						d.ldr.SetAttrUsedInIface(rs, true)
 						if d.ldr.AttrReachable(rs) {
@@ -274,33 +306,21 @@ func (d *deadcodePass) flood() {
 				d.ldr.SetAttrUsedInIface(rs, true)
 				d.ldr.SetAttrReachable(rs, false)
 			}
-			d.mark(rs, symIdx)
-		}
-		naux := d.ldr.NAux(symIdx)
-		for i := 0; i < naux; i++ {
-			a := d.ldr.Aux(symIdx, i)
-			if a.Type() == goobj.AuxGotype {
-				// A symbol being reachable doesn't imply we need its
-				// type descriptor. Don't mark it.
-				continue
+			if rs != 0 && !ldr.AttrReachable(rs) {
+				d.markSlow(rs, symIdx)
 			}
-			d.mark(a.Sym(), symIdx)
 		}
-		// Record sym if package init func (here naux != 0 is a cheap way
-		// to check first if it is a function symbol).
-		if naux != 0 && d.ldr.IsPkgInit(symIdx) {
-
+		for _, as := range auxSyms {
+			if as != 0 && !ldr.AttrReachable(as) {
+				d.markSlow(as, symIdx)
+			}
+		}
+		if flag2&goobj.SymFlagPkgInit != 0 && len(auxSyms) != 0 {
 			d.pkginits = append(d.pkginits, symIdx)
 		}
-		// Some host object symbols have an outer object, which acts like a
-		// "carrier" symbol, or it holds all the symbols for a particular
-		// section. We need to mark all "referenced" symbols from that carrier,
-		// so we make sure we're pulling in all outer symbols, and their sub
-		// symbols. This is not ideal, and these carrier/section symbols could
-		// be removed.
-		if d.ldr.IsExternal(symIdx) {
-			d.mark(d.ldr.OuterSym(symIdx), symIdx)
-			d.mark(d.ldr.SubSym(symIdx), symIdx)
+		if isExt {
+			d.mark(ldr.OuterSym(symIdx), symIdx)
+			d.mark(ldr.SubSym(symIdx), symIdx)
 		}
 
 		if len(methods) != 0 {
@@ -325,10 +345,300 @@ func (d *deadcodePass) flood() {
 	}
 }
 
+
+func (d *deadcodePass) floodParallel() {
+	if len(d.stack) == 0 {
+		return
+	}
+	ldr := d.ldr
+	if d.visitedWithIface == nil {
+		d.visitedWithIface = make([]uint32, (ldr.NSym()+31)/32)
+	}
+	visitedWithIface := d.visitedWithIface
+	checkWeak := d.ctxt.linkShared || d.ctxt.canUsePlugins
+	linkShared := d.ctxt.linkShared
+	canUsePlugins := d.ctxt.canUsePlugins
+	dynlink := d.dynlink
+	arch := d.ctxt.Arch
+
+	nWorkers := runtime.GOMAXPROCS(0)
+	if nWorkers > 16 {
+		nWorkers = 16
+	}
+
+	var mu sync.Mutex
+	cond := sync.NewCond(&mu)
+	global := d.stack
+	d.stack = nil
+	active := nWorkers
+	var waiters atomic.Int32
+	done := false
+
+	type workerResult struct {
+		ifaceMethod        map[methodsig]bool
+		genericIfaceMethod map[string]bool
+		markableMethods    []methodref
+		pkginits           []loader.Sym
+		reflectSeen        bool
+	}
+	results := make([]workerResult, nWorkers)
+
+	var wg sync.WaitGroup
+	wg.Add(nWorkers)
+	for w := 0; w < nWorkers; w++ {
+		go func(wid int) {
+			defer wg.Done()
+			res := &results[wid]
+			var local []loader.Sym
+			var methods []methodref
+			var auxSyms []loader.Sym
+			var sigtmp []methodsig
+
+			push := func(s loader.Sym) {
+				local = append(local, s)
+				if len(local) >= 96 && waiters.Load() > 0 {
+					half := len(local) / 2
+					mu.Lock()
+					global = append(global, local[:half]...)
+					cond.Signal()
+					mu.Unlock()
+					n := copy(local, local[half:])
+					local = local[:n]
+				}
+			}
+
+			for {
+				if len(local) == 0 {
+					mu.Lock()
+					active--
+					for len(global) == 0 {
+						if active == 0 {
+							done = true
+							cond.Broadcast()
+							mu.Unlock()
+							return
+						}
+						waiters.Add(1)
+						cond.Wait()
+						waiters.Add(-1)
+						if done {
+							mu.Unlock()
+							return
+						}
+					}
+					take := len(global)
+					if take > 64 {
+						take = 64
+					} else if take > 1 && waiters.Load() > 0 {
+						take = (take + 1) / 2
+					}
+					start := len(global) - take
+					local = append(local[:0], global[start:]...)
+					global = global[:start]
+					active++
+					mu.Unlock()
+				}
+
+				n := len(local) - 1
+				symIdx := local[n]
+				local = local[:n]
+
+				flag, flag2, isExt, relocs, auxSymsOut := ldr.DeadcodeSymInfo(symIdx, auxSyms)
+				auxSyms = auxSymsOut
+
+				if flag&goobj.SymFlagReflectMethod != 0 {
+					res.reflectSeen = true
+				}
+
+				isgotype := flag&goobj.SymFlagGoType != 0
+				var usedInIface bool
+				if isgotype {
+					if dynlink {
+						ldr.TryMarkUsedInIface(symIdx)
+					}
+					usedInIface = ldr.AttrUsedInIfaceAtomic(symIdx)
+					if usedInIface {
+						word := &visitedWithIface[symIdx>>5]
+						mask := uint32(1) << (symIdx & 31)
+						if atomic.LoadUint32(word)&mask != 0 || atomic.OrUint32(word, mask)&mask != 0 {
+							continue
+						}
+					}
+				}
+
+				methods = methods[:0]
+				for i := 0; uint(i) < uint(relocs.Count()); i++ {
+					r := relocs.At(i)
+					if r.Weak() {
+						if !checkWeak {
+							continue
+						}
+						convertWeakToStrong := false
+						if linkShared && flag2&goobj.SymFlagItab != 0 {
+							convertWeakToStrong = true
+						}
+						if canUsePlugins && r.Type().IsDirectCall() {
+							convertWeakToStrong = true
+						}
+						if !convertWeakToStrong {
+							continue
+						}
+					}
+					t := r.Type()
+					switch t {
+					case objabi.R_METHODOFF:
+						if i+2 >= relocs.Count() {
+							panic("expect three consecutive R_METHODOFF relocs")
+						}
+						if usedInIface {
+							methods = append(methods, methodref{src: symIdx, r: i})
+							rs := r.FastSym()
+							if rs == 0 {
+								rs = r.Sym()
+							}
+							if rs != 0 && ldr.TryMarkUsedInIface(rs) && ldr.AttrReachableAtomic(rs) {
+								push(rs)
+							}
+						}
+						i += 2
+						continue
+					case objabi.R_USETYPE:
+						continue
+					case objabi.R_USEIFACE:
+						rs := r.FastSym()
+						if rs == 0 {
+							rs = r.Sym()
+						}
+						if ldr.IsItab(rs) {
+							rs = decodeItabType(ldr, arch, rs)
+						}
+						if !ldr.IsGoType(rs) && !linkShared {
+							panic(fmt.Sprintf("R_USEIFACE in %s references %s which is not a type or itab", ldr.SymName(symIdx), ldr.SymName(rs)))
+						}
+						if rs != 0 && ldr.TryMarkUsedInIface(rs) && ldr.AttrReachableAtomic(rs) {
+							push(rs)
+						}
+						continue
+					case objabi.R_USEIFACEMETHOD:
+						rs := r.FastSym()
+						if rs == 0 {
+							rs = r.Sym()
+						}
+						if linkShared && (ldr.SymType(rs) == sym.SDYNIMPORT || ldr.SymType(rs) == sym.Sxxx) {
+							continue
+						}
+						m := d.decodeIfaceMethod(ldr, arch, rs, r.Add())
+						if res.ifaceMethod == nil {
+							res.ifaceMethod = make(map[methodsig]bool)
+						}
+						res.ifaceMethod[m] = true
+						continue
+					case objabi.R_USENAMEDMETHOD:
+						name := d.decodeGenericIfaceMethod(ldr, r.Sym())
+						if res.genericIfaceMethod == nil {
+							res.genericIfaceMethod = make(map[string]bool)
+						}
+						res.genericIfaceMethod[name] = true
+						continue
+					case objabi.R_INITORDER:
+						continue
+					}
+					rs := r.FastSym()
+					if rs == 0 {
+						rs = r.Sym()
+					}
+					if isgotype && usedInIface && rs != 0 && ldr.IsGoType(rs) {
+						if ldr.TryMarkUsedInIface(rs) && ldr.AttrReachableAtomic(rs) {
+							push(rs)
+						}
+					}
+					if rs != 0 && ldr.TryMarkReachable(rs) {
+						push(rs)
+					}
+				}
+				for _, as := range auxSyms {
+					if as != 0 && ldr.TryMarkReachable(as) {
+						push(as)
+					}
+				}
+				if flag2&goobj.SymFlagPkgInit != 0 && !isgotype && len(auxSyms) != 0 {
+					res.pkginits = append(res.pkginits, symIdx)
+				}
+				if isExt {
+					if os := ldr.OuterSym(symIdx); os != 0 && ldr.TryMarkReachable(os) {
+						push(os)
+					}
+					if ss := ldr.SubSym(symIdx); ss != 0 && ldr.TryMarkReachable(ss) {
+						push(ss)
+					}
+				}
+
+				if len(methods) != 0 {
+					if !isgotype {
+						panic("method found on non-type symbol")
+					}
+					var methodsigs []methodsig
+					methodsigs, sigtmp = decodeTypeMethodsInto(ldr, arch, symIdx, &relocs, sigtmp)
+					if len(methods) != len(methodsigs) {
+						panic(fmt.Sprintf("%q has %d method relocations for %d methods", ldr.SymName(symIdx), len(methods), len(methodsigs)))
+					}
+					for i, m := range methodsigs {
+						methods[i].m = m
+					}
+					res.markableMethods = append(res.markableMethods, methods...)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// Merge worker results deterministically.
+	for w := range results {
+		res := &results[w]
+		if res.reflectSeen {
+			d.reflectSeen = true
+		}
+		for m := range res.ifaceMethod {
+			d.ifaceMethod[m] = true
+		}
+		for name := range res.genericIfaceMethod {
+			d.genericIfaceMethod[name] = true
+		}
+		d.markableMethods = append(d.markableMethods, res.markableMethods...)
+		d.pkginits = append(d.pkginits, res.pkginits...)
+	}
+	// Preserve slice capacity for subsequent flood calls.
+	d.stack = global[:0]
+}
+
+func decodeTypeMethodsInto(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym, relocs *loader.Relocs, tmp []methodsig) ([]methodsig, []methodsig) {
+	p := ldr.Data(symIdx)
+	if !decodetypeHasUncommon(arch, p) {
+		panic(fmt.Sprintf("no methods on %q", ldr.SymName(symIdx)))
+	}
+	off := abi.RTypeSize(decodetypeKind(arch, p), arch.PtrSize)
+
+	mcount := int(decodeInuxi(arch, p[off+4:], 2))
+	moff := int(decodeInuxi(arch, p[off+4+2+2:], 4))
+	off += moff                // offset to array of reflect.method values
+	const sizeofMethod = 4 * 4 // sizeof reflect.method in program
+	if cap(tmp) < mcount {
+		tmp = make([]methodsig, mcount)
+	}
+	methods := tmp[:mcount]
+	for i := 0; i < mcount; i++ {
+		methods[i].name = decodetypeName(ldr, symIdx, relocs, off)
+		methods[i].typ = decodeRelocSym(ldr, symIdx, relocs, int32(off+4))
+		off += sizeofMethod
+	}
+	return methods, tmp
+}
+
 // mapinitcleanup walks all pkg init functions and looks for weak relocations
 // to mapinit symbols that are no longer reachable. It rewrites
 // the relocs to target a new no-op routine in the runtime.
 func (d *deadcodePass) mapinitcleanup() {
+	slices.Sort(d.pkginits)
 	for _, idx := range d.pkginits {
 		relocs := d.ldr.Relocs(idx)
 		var su *loader.SymbolBuilder
@@ -358,23 +668,37 @@ func (d *deadcodePass) mapinitcleanup() {
 
 func (d *deadcodePass) mark(symIdx, parent loader.Sym) {
 	if symIdx != 0 && !d.ldr.AttrReachable(symIdx) {
+		d.markSlow(symIdx, parent)
+	}
+}
+
+//go:noinline
+func (d *deadcodePass) markSlow(symIdx, parent loader.Sym) {
+	if d.useHeap {
 		d.wq.push(symIdx)
-		d.ldr.SetAttrReachable(symIdx, true)
-		if buildcfg.Experiment.FieldTrack && d.ldr.Reachparent[symIdx] == 0 {
-			d.ldr.Reachparent[symIdx] = parent
+	} else {
+		d.stack = append(d.stack, symIdx)
+	}
+	d.ldr.SetAttrReachable(symIdx, true)
+	if buildcfg.Experiment.FieldTrack && d.ldr.Reachparent[symIdx] == 0 {
+		d.ldr.Reachparent[symIdx] = parent
+	}
+	if *flagDumpDep {
+		d.dumpDep(symIdx, parent)
+	}
+}
+
+//go:noinline
+func (d *deadcodePass) dumpDep(symIdx, parent loader.Sym) {
+	to := d.ldr.SymName(symIdx)
+	if to != "" {
+		to = d.dumpDepAddFlags(to, symIdx)
+		from := "_"
+		if parent != 0 {
+			from = d.ldr.SymName(parent)
+			from = d.dumpDepAddFlags(from, parent)
 		}
-		if *flagDumpDep {
-			to := d.ldr.SymName(symIdx)
-			if to != "" {
-				to = d.dumpDepAddFlags(to, symIdx)
-				from := "_"
-				if parent != 0 {
-					from = d.ldr.SymName(parent)
-					from = d.dumpDepAddFlags(from, parent)
-				}
-				fmt.Printf("%s -> %s\n", from, to)
-			}
-		}
+		fmt.Printf("%s -> %s\n", from, to)
 	}
 }
 
@@ -467,7 +791,7 @@ func deadcode(ctxt *Link) {
 		}
 		d.markableMethods = rem
 
-		if d.wq.empty() {
+		if (d.useHeap && d.wq.empty()) || (!d.useHeap && len(d.stack) == 0) {
 			// No new work was discovered. Done.
 			break
 		}
