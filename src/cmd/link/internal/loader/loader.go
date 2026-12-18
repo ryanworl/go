@@ -13,6 +13,7 @@ import (
 	"cmd/internal/sys"
 	"cmd/link/internal/sym"
 	"debug/elf"
+	"encoding/binary"
 	"fmt"
 	"internal/abi"
 	"internal/buildcfg"
@@ -21,9 +22,11 @@ import (
 	"log"
 	"math/bits"
 	"os"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -387,18 +390,15 @@ func (st *loadState) addSym(name string, ver int, r *oReader, li uint32, kind in
 	if int(i) != len(l.objSyms) { // overflow
 		panic("too many symbols")
 	}
-	addToGlobal := func() {
-		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
-	}
 	if name == "" && kind != hashed64Def && kind != hashedDef {
-		addToGlobal()
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
 		return i // unnamed aux symbol
 	}
 	if ver == r.version {
 		// Static symbol. Add its global index but don't
 		// add to name lookup table, as it cannot be
 		// referenced by name.
-		addToGlobal()
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
 		return i
 	}
 	switch kind {
@@ -409,53 +409,12 @@ func (st *loadState) addSym(name string, ver int, r *oReader, li uint32, kind in
 		// We still add it to the lookup table, as it may still be
 		// referenced by name (e.g. through linkname).
 		l.symsByName[ver][name] = i
-		addToGlobal()
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
 		return i
-	case hashed64Def, hashedDef:
-		// Hashed (content-addressable) symbol. Check the hash
-		// but don't add to name lookup table, as they are not
-		// referenced by name. Also no need to do overwriting
-		// check, as same hash indicates same content.
-		var checkHash func() (symAndSize, bool)
-		var addToHashMap func(symAndSize)
-		var h64 uint64        // only used for hashed64Def
-		var h *goobj.HashType // only used for hashedDef
-		if kind == hashed64Def {
-			checkHash = func() (symAndSize, bool) {
-				h64 = r.Hash64(li - uint32(r.ndef))
-				s, existed := st.hashed64Syms[h64]
-				return s, existed
-			}
-			addToHashMap = func(ss symAndSize) { st.hashed64Syms[h64] = ss }
-		} else {
-			checkHash = func() (symAndSize, bool) {
-				h = r.Hash(li - uint32(r.ndef+r.nhashed64def))
-				s, existed := st.hashedSyms[*h]
-				return s, existed
-			}
-			addToHashMap = func(ss symAndSize) { st.hashedSyms[*h] = ss }
-		}
-		siz := osym.Siz()
-		if s, existed := checkHash(); existed {
-			// The content hash is built from symbol data and relocations. In the
-			// object file, the symbol data may not always contain trailing zeros,
-			// e.g. for [5]int{1,2,3} and [100]int{1,2,3}, the data is same
-			// (although the size is different).
-			// Also, for short symbols, the content hash is the identity function of
-			// the 8 bytes, and trailing zeros doesn't change the hash value, e.g.
-			// hash("A") == hash("A\0\0\0").
-			// So when two symbols have the same hash, we need to use the one with
-			// larger size.
-			if siz > s.size {
-				// New symbol has larger size, use the new one. Rewrite the index mapping.
-				l.objSyms[s.sym] = objSym{r.objidx, li}
-				addToHashMap(symAndSize{s.sym, siz})
-			}
-			return s.sym
-		}
-		addToHashMap(symAndSize{i, siz})
-		addToGlobal()
-		return i
+	case hashed64Def:
+		return st.addHashed64Sym(r, li, osym.Siz())
+	case hashedDef:
+		return st.addHashedSym(r, li, osym.Siz())
 	}
 
 	// Non-package (named) symbol.
@@ -463,7 +422,7 @@ func (st *loadState) addSym(name string, ver int, r *oReader, li uint32, kind in
 	oldi, existed := l.symsByName[ver][name]
 	if !existed {
 		l.symsByName[ver][name] = i
-		addToGlobal()
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
 		return i
 	}
 	// symbol already exists
@@ -796,19 +755,15 @@ func (l *Loader) Lookup(name string, ver int) Sym {
 
 // Check that duplicate symbols have same contents.
 func (l *Loader) checkdup(name string, r *oReader, li uint32, dup Sym) {
-	rdup, ldup := l.toLocal(dup)
-	l.checkdupObj(name, r, li, rdup, ldup)
-}
-
-func (l *Loader) checkdupObj(name string, r *oReader, li uint32, rdup *oReader, ldup uint32) {
 	p := r.Data(li)
+	rdup, ldup := l.toLocal(dup)
 	pdup := rdup.Data(ldup)
 	reason := "same length but different contents"
 	if len(p) != len(pdup) {
 		reason = fmt.Sprintf("new length %d != old length %d", len(p), len(pdup))
 	} else if bytes.Equal(p, pdup) {
 		// For BSS symbols, we need to check size as well, see issue 46653.
-		szdup := int64(rdup.Sym(ldup).Siz())
+		szdup := l.SymSize(dup)
 		sz := int64(r.Sym(li).Siz())
 		if szdup == sz {
 			return
@@ -2596,11 +2551,100 @@ func (l *Loader) Preload(localSymVersion int, f *bio.Reader, lib *sym.Library, u
 	return r.Fingerprint()
 }
 
+type hashed64Entry struct {
+	key  uint64
+	sym  Sym
+	size uint32
+}
+
+type hashed64Table struct {
+	entries []hashed64Entry
+	mask    uint64
+	count   int
+}
+
+func newHashed64Table(hint int) hashed64Table {
+	size := 16
+	for size < hint*2 {
+		size <<= 1
+	}
+	return hashed64Table{
+		entries: make([]hashed64Entry, size),
+		mask:    uint64(size - 1),
+	}
+}
+
+func (t *hashed64Table) grow() {
+	newSize := len(t.entries) * 2
+	if newSize < 16 {
+		newSize = 16
+	}
+	newEntries := make([]hashed64Entry, newSize)
+	mask := uint64(newSize - 1)
+	for _, e := range t.entries {
+		if e.sym == 0 {
+			continue
+		}
+		h := e.key * 0x9e3779b97f4a7c15
+		idx := (h ^ (h >> 32)) & mask
+		for newEntries[idx].sym != 0 {
+			idx = (idx + 1) & mask
+		}
+		newEntries[idx] = e
+	}
+	t.entries = newEntries
+	t.mask = mask
+}
+
+type hashedEntry struct {
+	sym  Sym
+	size uint32
+	key  goobj.HashType
+}
+
+type hashedTable struct {
+	entries []hashedEntry
+	mask    uint64
+	count   int
+}
+
+func newHashedTable(hint int) hashedTable {
+	size := 16
+	for size < hint*2 {
+		size <<= 1
+	}
+	return hashedTable{
+		entries: make([]hashedEntry, size),
+		mask:    uint64(size - 1),
+	}
+}
+
+func (t *hashedTable) grow() {
+	newSize := len(t.entries) * 2
+	if newSize < 16 {
+		newSize = 16
+	}
+	newEntries := make([]hashedEntry, newSize)
+	mask := uint64(newSize - 1)
+	for _, e := range t.entries {
+		if e.sym == 0 {
+			continue
+		}
+		idx := (binary.LittleEndian.Uint64(e.key[:8]) >> 3) & mask
+		for newEntries[idx].sym != 0 {
+			idx = (idx + 1) & mask
+		}
+		newEntries[idx] = e
+	}
+	t.entries = newEntries
+	t.mask = mask
+}
+
 // Holds the loader along with temporary states for loading symbols.
 type loadState struct {
 	l            *Loader
-	hashed64Syms map[uint64]symAndSize         // short hashed (content-addressable) symbols, keyed by content hash
-	hashedSyms   map[goobj.HashType]symAndSize // hashed (content-addressable) symbols, keyed by content hash
+	hashed64Syms hashed64Table // short hashed (content-addressable) symbols, keyed by content hash
+	hashedSyms   hashedTable   // hashed (content-addressable) symbols, keyed by content hash
 
 	linknameVarRefs []linknameVarRef // linknamed var refererces
 }
@@ -2611,111 +2655,806 @@ type linknameVarRef struct {
 	sym  Sym
 }
 
+func (st *loadState) addHashed64Sym(r *oReader, li uint32, siz uint32) Sym {
+	l := st.l
+	t := &st.hashed64Syms
+	if len(t.entries) == 0 || t.count*4 >= len(t.entries)*3 {
+		t.grow()
+	}
+	h64 := r.Hash64(li - uint32(r.ndef))
+	h := h64 * 0x9e3779b97f4a7c15
+	idx := (h ^ (h >> 32)) & t.mask
+	entries := t.entries
+	for {
+		e := &entries[idx]
+		if e.sym == 0 {
+			i := Sym(len(l.objSyms))
+			if int(i) != len(l.objSyms) {
+				panic("too many symbols")
+			}
+			e.key = h64
+			e.sym = i
+			e.size = siz
+			t.count++
+			l.objSyms = append(l.objSyms, objSym{r.objidx, li})
+			return i
+		}
+		if e.key == h64 {
+			if siz > e.size {
+				l.objSyms[e.sym] = objSym{r.objidx, li}
+				e.size = siz
+			}
+			return e.sym
+		}
+		idx = (idx + 1) & t.mask
+	}
+}
+
+func (st *loadState) addHashedSym(r *oReader, li uint32, siz uint32) Sym {
+	l := st.l
+	t := &st.hashedSyms
+	if len(t.entries) == 0 || t.count*4 >= len(t.entries)*3 {
+		t.grow()
+	}
+	hp := r.Hash(li - uint32(r.ndef+r.nhashed64def))
+	key := *hp
+	idx := binary.LittleEndian.Uint64(key[:8]) & t.mask
+	entries := t.entries
+	for {
+		e := &entries[idx]
+		if e.sym == 0 {
+			i := Sym(len(l.objSyms))
+			if int(i) != len(l.objSyms) {
+				panic("too many symbols")
+			}
+			e.key = key
+			e.sym = i
+			e.size = siz
+			t.count++
+			l.objSyms = append(l.objSyms, objSym{r.objidx, li})
+			return i
+		}
+		if e.key == key {
+			if siz > e.size {
+				l.objSyms[e.sym] = objSym{r.objidx, li}
+				e.size = siz
+			}
+			return e.sym
+		}
+		idx = (idx + 1) & t.mask
+	}
+}
+
 // Preload symbols of given kind from an object.
 func (st *loadState) preloadSyms(r *oReader, kind int) {
 	l := st.l
-	var start, end uint32
 	switch kind {
 	case pkgDef:
-		start = 0
-		end = uint32(r.ndef)
-	case hashed64Def:
-		start = uint32(r.ndef)
-		end = uint32(r.ndef + r.nhashed64def)
-	case hashedDef:
-		start = uint32(r.ndef + r.nhashed64def)
-		end = uint32(r.ndef + r.nhashed64def + r.nhasheddef)
-	case nonPkgDef:
-		start = uint32(r.ndef + r.nhashed64def + r.nhasheddef)
-		end = uint32(r.ndef + r.nhashed64def + r.nhasheddef + r.NNonpkgdef())
-	default:
-		panic("preloadSyms: bad kind")
-	}
-	l.growAttrBitmaps(len(l.objSyms) + int(end-start))
-	loadingRuntimePkg := r.unit.Lib.Pkg == "runtime"
-	for i := start; i < end; i++ {
-		osym := r.Sym(i)
-		var name string
-		var v int
-		if kind != hashed64Def && kind != hashedDef { // we don't need the name, etc. for hashed symbols
-			name = osym.Name(r.Reader)
-			v = abiToVer(osym.ABI(), r.version)
-		}
-		gi := st.addSym(name, v, r, i, kind, osym)
-		r.syms[i] = gi
-		if kind == nonPkgDef && (osym.IsLinkname() || osym.IsLinknameStd()) && r.DataSize(i) == 0 && strings.Contains(name, ".") {
-			// This is a linknamed "var" "reference" (var x T with no data and //go:linkname x).
-			// We want to check if a linkname reference is allowed. Here we haven't loaded all
-			// symbol definitions, so we don't yet know all the push linknames. So we add to a
-			// list and check later after all symbol defs are loaded. Linknamed vars are rare,
-			// so this list won't be long.
-			// Only check references (pull), not definitions (push, with non-zero size),
-			// so push is always allowed.
-			// This use of linkname is usually for referencing C symbols, so allow symbols
-			// with no "." in its name (not a regular Go symbol).
-			// Linkname is always a non-package reference.
-			st.linknameVarRefs = append(st.linknameVarRefs, linknameVarRef{r, name, gi})
-		}
-		if osym.Local() {
-			l.SetAttrLocal(gi, true)
-		}
-		if osym.UsedInIface() {
-			l.SetAttrUsedInIface(gi, true)
-		}
-		if strings.HasPrefix(name, "runtime.") ||
-			(loadingRuntimePkg && strings.HasPrefix(name, "type:")) {
-			if bi := goobj.BuiltinIdx(name, int(osym.ABI())); bi != -1 {
-				// This is a definition of a builtin symbol. Record where it is.
-				l.builtinSyms[bi] = gi
+		end := uint32(r.ndef)
+		l.growAttrBitmaps(len(l.objSyms) + int(end))
+		loadingRuntimePkg := r.unit.Lib.Pkg == "runtime"
+		for i := uint32(0); i < end; i++ {
+			osym := r.Sym(i)
+			name := osym.Name(r.Reader)
+			v := abiToVer(osym.ABI(), r.version)
+			gi := Sym(len(l.objSyms))
+			if int(gi) != len(l.objSyms) {
+				panic("too many symbols")
+			}
+			if name != "" && v != r.version {
+				l.symsByName[v][name] = gi
+			}
+			l.objSyms = append(l.objSyms, objSym{r.objidx, i})
+			r.syms[i] = gi
+			flag := osym.Flag()
+			flag2 := osym.Flag2()
+			if flag&goobj.SymFlagLocal != 0 {
+				l.SetAttrLocal(gi, true)
+			}
+			if flag2&goobj.SymFlagUsedInIface != 0 {
+				l.SetAttrUsedInIface(gi, true)
+			}
+			if len(name) > 0 && (strings.HasPrefix(name, "runtime.") ||
+				(loadingRuntimePkg && strings.HasPrefix(name, "type:"))) {
+				if bi := goobj.BuiltinIdx(name, int(osym.ABI())); bi != -1 {
+					l.builtinSyms[bi] = gi
+				}
+			}
+			if a := int32(osym.Align()); a != 0 && a > l.SymAlign(gi) {
+				l.SetSymAlign(gi, a)
+			}
+			if flag2&goobj.SymFlagWasmExport != 0 {
+				l.WasmExports = append(l.WasmExports, gi)
 			}
 		}
-		if a := int32(osym.Align()); a != 0 && a > l.SymAlign(gi) {
-			l.SetSymAlign(gi, a)
+	case hashed64Def:
+		start := uint32(r.ndef)
+		end := uint32(r.ndef + r.nhashed64def)
+		l.growAttrBitmaps(len(l.objSyms) + int(end-start))
+		for i := start; i < end; i++ {
+			osym := r.Sym(i)
+			gi := st.addHashed64Sym(r, i, osym.Siz())
+			r.syms[i] = gi
+			if flag := osym.Flag(); flag&goobj.SymFlagLocal != 0 {
+				l.SetAttrLocal(gi, true)
+			}
+			if flag2 := osym.Flag2(); flag2 != 0 {
+				if flag2&goobj.SymFlagUsedInIface != 0 {
+					l.SetAttrUsedInIface(gi, true)
+				}
+				if flag2&goobj.SymFlagWasmExport != 0 {
+					l.WasmExports = append(l.WasmExports, gi)
+				}
+			}
+			if a := int32(osym.Align()); a != 0 && a > l.SymAlign(gi) {
+				l.SetSymAlign(gi, a)
+			}
 		}
-		if osym.WasmExport() {
-			l.WasmExports = append(l.WasmExports, gi)
+	case hashedDef:
+		start := uint32(r.ndef + r.nhashed64def)
+		end := uint32(r.ndef + r.nhashed64def + r.nhasheddef)
+		l.growAttrBitmaps(len(l.objSyms) + int(end-start))
+		for i := start; i < end; i++ {
+			osym := r.Sym(i)
+			gi := st.addHashedSym(r, i, osym.Siz())
+			r.syms[i] = gi
+			if flag := osym.Flag(); flag&goobj.SymFlagLocal != 0 {
+				l.SetAttrLocal(gi, true)
+			}
+			if flag2 := osym.Flag2(); flag2 != 0 {
+				if flag2&goobj.SymFlagUsedInIface != 0 {
+					l.SetAttrUsedInIface(gi, true)
+				}
+				if flag2&goobj.SymFlagWasmExport != 0 {
+					l.WasmExports = append(l.WasmExports, gi)
+				}
+			}
+			if a := int32(osym.Align()); a != 0 && a > l.SymAlign(gi) {
+				l.SetSymAlign(gi, a)
+			}
 		}
+	case nonPkgDef:
+		start := uint32(r.ndef + r.nhashed64def + r.nhasheddef)
+		end := uint32(r.ndef + r.nhashed64def + r.nhasheddef + r.NNonpkgdef())
+		l.growAttrBitmaps(len(l.objSyms) + int(end-start))
+		loadingRuntimePkg := r.unit.Lib.Pkg == "runtime"
+		for i := start; i < end; i++ {
+			osym := r.Sym(i)
+			name := osym.Name(r.Reader)
+			v := abiToVer(osym.ABI(), r.version)
+			gi := st.addSym(name, v, r, i, nonPkgDef, osym)
+			r.syms[i] = gi
+			flag := osym.Flag()
+			flag2 := osym.Flag2()
+			if flag2&(goobj.SymFlagLinkname|goobj.SymFlagLinknameStd) != 0 && r.DataSize(i) == 0 && strings.Contains(name, ".") {
+				st.linknameVarRefs = append(st.linknameVarRefs, linknameVarRef{r, name, gi})
+			}
+			if flag&goobj.SymFlagLocal != 0 {
+				l.SetAttrLocal(gi, true)
+			}
+			if flag2&goobj.SymFlagUsedInIface != 0 {
+				l.SetAttrUsedInIface(gi, true)
+			}
+			if len(name) > 0 && (strings.HasPrefix(name, "runtime.") ||
+				(loadingRuntimePkg && strings.HasPrefix(name, "type:"))) {
+				if bi := goobj.BuiltinIdx(name, int(osym.ABI())); bi != -1 {
+					l.builtinSyms[bi] = gi
+				}
+			}
+			if a := int32(osym.Align()); a != 0 && a > l.SymAlign(gi) {
+				l.SetSymAlign(gi, a)
+			}
+			if flag2&goobj.SymFlagWasmExport != 0 {
+				l.WasmExports = append(l.WasmExports, gi)
+			}
+		}
+	default:
+		panic("preloadSyms: bad kind")
 	}
 }
 
 // Add syms, hashed (content-addressable) symbols, non-package symbols, and
 // references to external symbols (which are always named).
 func (l *Loader) LoadSyms(arch *sys.Arch) {
-	l.loadingSyms = true
 	// Allocate space for symbols, making a guess as to how much space we need.
 	// This function was determined empirically by looking at the cmd/compile on
 	// Darwin, and picking factors for hashed and hashed64 syms.
-	var symSize, hashedSize, hashed64Size int
-	for _, r := range l.objs[goObjStart:] {
-		symSize += r.ndef + r.nhasheddef/2 + r.nhashed64def/2 + r.NNonpkgdef()
+	l.loadingSyms = true
+	objs := l.objs[goObjStart:]
+	var symSize, maxSyms, hashedSize, hashed64Size int
+	var totalPkgDef, totalHashed64, totalHashed int
+	for _, r := range objs {
+		nonpkg := r.NNonpkgdef()
+		totalPkgDef += r.ndef
+		totalHashed64 += r.nhashed64def
+		totalHashed += r.nhasheddef
+		symSize += r.ndef + r.nhasheddef/2 + r.nhashed64def/2 + nonpkg
+		maxSyms += r.ndef + r.nhasheddef + r.nhashed64def + nonpkg
 		hashedSize += r.nhasheddef / 2
 		hashed64Size += r.nhashed64def / 2
 	}
+	if symSize < totalPkgDef+1 {
+		symSize = totalPkgDef + 1
+	}
 	// Index 0 is invalid for symbols.
-	l.objSyms = make([]objSym, 1, symSize)
+	l.objSyms = make([]objSym, 1+totalPkgDef, symSize)
+	l.growAttrBitmaps(maxSyms + 1)
+
+	// Pre-assign deterministic global indices 1..totalPkgDef to all pkgDef symbols.
+	pkgStarts := make([]Sym, len(objs))
+	curGi := Sym(1)
+	for oi, r := range objs {
+		pkgStarts[oi] = curGi
+		base := curGi
+		end := uint32(r.ndef)
+		for i := uint32(0); i < end; i++ {
+			l.objSyms[base+Sym(i)] = objSym{r.objidx, i}
+			r.syms[i] = base + Sym(i)
+		}
+		curGi += Sym(end)
+	}
+	if int(curGi) != len(l.objSyms) {
+		panic("too many symbols")
+	}
+	l.npkgsyms = l.NSym()
 
 	st := loadState{
 		l:            l,
-		hashed64Syms: make(map[uint64]symAndSize, hashed64Size),
-		hashedSyms:   make(map[goobj.HashType]symAndSize, hashedSize),
+		hashed64Syms: newHashed64Table(hashed64Size),
 	}
 
-	for _, r := range l.objs[goObjStart:] {
-		st.preloadSyms(r, pkgDef)
+	type pkgSideEffects struct {
+		local       []Sym
+		usedInIface []Sym
+		aligns      []struct {
+			s Sym
+			a int32
+		}
+		builtins []struct {
+			bi int
+			s  Sym
+		}
+		wasmExports []Sym
 	}
-	l.npkgsyms = l.NSym()
-	for _, r := range l.objs[goObjStart:] {
-		st.preloadSyms(r, hashed64Def)
-		st.preloadSyms(r, hashedDef)
+	var eff0, eff1 pkgSideEffects
+
+	const (
+		hFlagLocal       uint8 = 1 << 0
+		hFlagUsedInIface uint8 = 1 << 1
+		hFlagWasmExport  uint8 = 1 << 2
+	)
+	type hashedWinner struct {
+		os    objSym
+		flags uint8
+		align int32
+	}
+
+	h64Uids := make([]uint32, totalHashed64)
+	h64Winners := make([]hashedWinner, 1, hashed64Size+1)
+
+	const nHashShards = 8
+	hUids := make([]uint32, totalHashed)
+	var hShardWinners [nHashShards][]hashedWinner
+	var hShardCounts [nHashShards]int
+
+	// Prefix offsets for each object's hashedDef slice so bucketing can run in parallel.
+	objHPos := make([]int, len(objs))
+	{
+		pos := 0
+		for oi, r := range objs {
+			objHPos[oi] = pos
+			pos += r.nhasheddef
+		}
+	}
+
+	// Build symsByName[0], symsByName[1], hashed64Syms, and 8-way sharded hashedSyms in parallel.
+	var wg sync.WaitGroup
+	wg.Add(4)
+
+	// Worker 1: pkgDef ver == 0 + static (ver == r.version)
+	go func() {
+		defer wg.Done()
+		m := l.symsByName[0]
+		for oi, r := range objs {
+			base := pkgStarts[oi]
+			end := uint32(r.ndef)
+			loadingRuntimePkg := r.unit.Lib.Pkg == "runtime"
+			for i := uint32(0); i < end; i++ {
+				osym := r.Sym(i)
+				v := abiToVer(osym.ABI(), r.version)
+				if v == 1 {
+					continue
+				}
+				gi := base + Sym(i)
+				name := osym.Name(r.Reader)
+				if name != "" && v != r.version {
+					m[name] = gi
+				}
+				if flag := osym.Flag(); flag&goobj.SymFlagLocal != 0 {
+					eff0.local = append(eff0.local, gi)
+				}
+				if flag2 := osym.Flag2(); flag2 != 0 {
+					if flag2&goobj.SymFlagUsedInIface != 0 {
+						eff0.usedInIface = append(eff0.usedInIface, gi)
+					}
+					if flag2&goobj.SymFlagWasmExport != 0 {
+						eff0.wasmExports = append(eff0.wasmExports, gi)
+					}
+				}
+				if len(name) > 0 && (strings.HasPrefix(name, "runtime.") ||
+					(loadingRuntimePkg && strings.HasPrefix(name, "type:"))) {
+					if bi := goobj.BuiltinIdx(name, int(osym.ABI())); bi != -1 {
+						eff0.builtins = append(eff0.builtins, struct {
+							bi int
+							s  Sym
+						}{bi, gi})
+					}
+				}
+				if a := int32(osym.Align()); a != 0 {
+					eff0.aligns = append(eff0.aligns, struct {
+						s Sym
+						a int32
+					}{gi, a})
+				}
+			}
+		}
+	}()
+
+	// Worker 2: pkgDef ver == 1
+	go func() {
+		defer wg.Done()
+		m := l.symsByName[1]
+		for oi, r := range objs {
+			base := pkgStarts[oi]
+			end := uint32(r.ndef)
+			loadingRuntimePkg := r.unit.Lib.Pkg == "runtime"
+			for i := uint32(0); i < end; i++ {
+				osym := r.Sym(i)
+				v := abiToVer(osym.ABI(), r.version)
+				if v != 1 {
+					continue
+				}
+				gi := base + Sym(i)
+				name := osym.Name(r.Reader)
+				if name != "" {
+					m[name] = gi
+				}
+				if flag := osym.Flag(); flag&goobj.SymFlagLocal != 0 {
+					eff1.local = append(eff1.local, gi)
+				}
+				if flag2 := osym.Flag2(); flag2 != 0 {
+					if flag2&goobj.SymFlagUsedInIface != 0 {
+						eff1.usedInIface = append(eff1.usedInIface, gi)
+					}
+					if flag2&goobj.SymFlagWasmExport != 0 {
+						eff1.wasmExports = append(eff1.wasmExports, gi)
+					}
+				}
+				if len(name) > 0 && (strings.HasPrefix(name, "runtime.") ||
+					(loadingRuntimePkg && strings.HasPrefix(name, "type:"))) {
+					if bi := goobj.BuiltinIdx(name, int(osym.ABI())); bi != -1 {
+						eff1.builtins = append(eff1.builtins, struct {
+							bi int
+							s  Sym
+						}{bi, gi})
+					}
+				}
+				if a := int32(osym.Align()); a != 0 {
+					eff1.aligns = append(eff1.aligns, struct {
+						s Sym
+						a int32
+					}{gi, a})
+				}
+			}
+		}
+	}()
+
+	// Worker 3: deduplicate all hashed64Def symbols and pre-extract flags/align while osym is in L1.
+	go func() {
+		defer wg.Done()
+		t := &st.hashed64Syms
+		pos := 0
+		for _, r := range objs {
+			start := uint32(r.ndef)
+			end := uint32(r.ndef + r.nhashed64def)
+			for i := start; i < end; i++ {
+				if t.count*4 >= len(t.entries)*3 {
+					t.grow()
+				}
+				osym := r.Sym(i)
+				siz := osym.Siz()
+				var hf uint8
+				if osym.Flag()&goobj.SymFlagLocal != 0 {
+					hf |= hFlagLocal
+				}
+				if f2 := osym.Flag2(); f2 != 0 {
+					if f2&goobj.SymFlagUsedInIface != 0 {
+						hf |= hFlagUsedInIface
+					}
+					if f2&goobj.SymFlagWasmExport != 0 {
+						hf |= hFlagWasmExport
+					}
+				}
+				al := int32(osym.Align())
+				h64 := r.Hash64(i - start)
+				h := h64 * 0x9e3779b97f4a7c15
+				entries := t.entries
+				mask := uint64(len(entries) - 1)
+				idx := (h ^ (h >> 32)) & mask
+				for {
+					e := &entries[idx]
+					if e.sym == 0 {
+						uid := Sym(len(h64Winners))
+						e.key = h64
+						e.sym = uid
+						e.size = siz
+						t.count++
+						h64Winners = append(h64Winners, hashedWinner{
+							os:    objSym{r.objidx, i},
+							flags: hf,
+							align: al,
+						})
+						h64Uids[pos] = uint32(uid)
+						break
+					}
+					if e.key == h64 {
+						w := &h64Winners[e.sym]
+						if siz > e.size {
+							w.os = objSym{r.objidx, i}
+							e.size = siz
+						}
+						w.flags |= hf
+						if al > w.align {
+							w.align = al
+						}
+						h64Uids[pos] = uint32(e.sym)
+						break
+					}
+					idx = (idx + 1) & mask
+				}
+				pos++
+			}
+		}
+	}()
+
+	// Worker 4: zero-allocation 8-way sharded parallel deduplication of hashedDef symbols.
+	go func() {
+		defer wg.Done()
+		if totalHashed == 0 {
+			for sh := 0; sh < nHashShards; sh++ {
+				hShardWinners[sh] = make([]hashedWinner, 1)
+			}
+			return
+		}
+		shardHint := hashedSize/nHashShards + 16
+		var swg sync.WaitGroup
+		swg.Add(nHashShards)
+		for sh := 0; sh < nHashShards; sh++ {
+			go func(sh int) {
+				defer swg.Done()
+				t := newHashedTable(shardHint)
+				winners := make([]hashedWinner, 1, shardHint+1)
+				shByte := uint8(sh)
+				shTag := uint32(sh) << 28
+				for oi, r := range objs {
+					nh := r.nhasheddef
+					if nh == 0 {
+						continue
+					}
+					startH := uint32(r.ndef + r.nhashed64def)
+					posBase := objHPos[oi]
+					for k := uint32(0); k < uint32(nh); k++ {
+						kp := r.Hash(k)
+						if kp[0]&(nHashShards-1) != shByte {
+							continue
+						}
+						key := *kp
+						li := startH + k
+						osym := r.Sym(li)
+						siz := osym.Siz()
+						var hf uint8
+						if osym.Flag()&goobj.SymFlagLocal != 0 {
+							hf |= hFlagLocal
+						}
+						if f2 := osym.Flag2(); f2 != 0 {
+							if f2&goobj.SymFlagUsedInIface != 0 {
+								hf |= hFlagUsedInIface
+							}
+							if f2&goobj.SymFlagWasmExport != 0 {
+								hf |= hFlagWasmExport
+							}
+						}
+						al := int32(osym.Align())
+						if t.count*4 >= len(t.entries)*3 {
+							t.grow()
+						}
+						entries := t.entries
+						mask := uint64(len(entries) - 1)
+						idx := (binary.LittleEndian.Uint64(key[:8]) >> 3) & mask
+						for {
+							e := &entries[idx]
+							if e.sym == 0 {
+								uid := Sym(len(winners))
+								e.key = key
+								e.sym = uid
+								e.size = siz
+								t.count++
+								winners = append(winners, hashedWinner{
+									os:    objSym{r.objidx, li},
+									flags: hf,
+									align: al,
+								})
+								hUids[posBase+int(k)] = shTag | uint32(uid)
+								break
+							}
+							if e.key == key {
+								w := &winners[e.sym]
+								if siz > e.size {
+									w.os = objSym{r.objidx, li}
+									e.size = siz
+								}
+								w.flags |= hf
+								if al > w.align {
+									w.align = al
+								}
+								hUids[posBase+int(k)] = shTag | uint32(e.sym)
+								break
+							}
+							idx = (idx + 1) & mask
+						}
+					}
+				}
+				hShardWinners[sh] = winners
+				hShardCounts[sh] = t.count
+			}(sh)
+		}
+		swg.Wait()
+	}()
+
+	wg.Wait()
+
+	// Apply pkgDef side effects.
+	applyEff := func(eff *pkgSideEffects) {
+		for _, s := range eff.local {
+			l.SetAttrLocal(s, true)
+		}
+		for _, s := range eff.usedInIface {
+			l.SetAttrUsedInIface(s, true)
+		}
+		for _, b := range eff.builtins {
+			l.builtinSyms[b.bi] = b.s
+		}
+		for _, al := range eff.aligns {
+			if al.a > l.SymAlign(al.s) {
+				l.SetSymAlign(al.s, al.a)
+			}
+		}
+		l.WasmExports = append(l.WasmExports, eff.wasmExports...)
+	}
+	applyEff(&eff0)
+	applyEff(&eff1)
+	if len(eff0.wasmExports) > 0 && len(eff1.wasmExports) > 0 {
+		slices.Sort(l.WasmExports)
+	}
+
+	// Assign exact deterministic global Sym indices for hashed64Def, hashedDef, nonPkgDef
+	// without re-reading r.Sym(i) for hashed symbols.
+	h64Global := make([]Sym, len(h64Winners))
+	var hGlobal [nHashShards][]Sym
+	totalHashedUnique := 0
+	for sh := 0; sh < nHashShards; sh++ {
+		hGlobal[sh] = make([]Sym, len(hShardWinners[sh]))
+		totalHashedUnique += hShardCounts[sh]
+	}
+	h64Pos, hPos := 0, 0
+	for _, r := range objs {
+		// hashed64Def
+		start64 := uint32(r.ndef)
+		end64 := uint32(r.ndef + r.nhashed64def)
+		for i := start64; i < end64; i++ {
+			uid := h64Uids[h64Pos]
+			h64Pos++
+			gi := h64Global[uid]
+			if gi == 0 {
+				gi = Sym(len(l.objSyms))
+				if int(gi) != len(l.objSyms) {
+					panic("too many symbols")
+				}
+				h64Global[uid] = gi
+				w := &h64Winners[uid]
+				l.objSyms = append(l.objSyms, w.os)
+				if w.flags != 0 {
+					if w.flags&hFlagLocal != 0 {
+						l.SetAttrLocal(gi, true)
+					}
+					if w.flags&hFlagUsedInIface != 0 {
+						l.SetAttrUsedInIface(gi, true)
+					}
+					if w.flags&hFlagWasmExport != 0 {
+						l.WasmExports = append(l.WasmExports, gi)
+					}
+				}
+				if w.align != 0 && w.align > l.SymAlign(gi) {
+					l.SetSymAlign(gi, w.align)
+				}
+			}
+			r.syms[i] = gi
+		}
+		// hashedDef
+		if nh := r.nhasheddef; nh > 0 {
+			startH := end64
+			rSymsH := r.syms[startH : startH+uint32(nh)]
+			uidsH := hUids[hPos : hPos+nh]
+			hPos += nh
+			_ = rSymsH[nh-1]
+			for j, packed := range uidsH {
+				sh := (packed >> 28) & (nHashShards - 1)
+				uid := packed & 0x0fffffff
+				hg := hGlobal[sh]
+				gi := hg[uid]
+				if gi == 0 {
+					gi = Sym(len(l.objSyms))
+					if int(gi) != len(l.objSyms) {
+						panic("too many symbols")
+					}
+					hg[uid] = gi
+					w := &hShardWinners[sh][uid]
+					l.objSyms = append(l.objSyms, w.os)
+					if w.flags != 0 {
+						if w.flags&hFlagLocal != 0 {
+							l.SetAttrLocal(gi, true)
+						}
+						if w.flags&hFlagUsedInIface != 0 {
+							l.SetAttrUsedInIface(gi, true)
+						}
+						if w.flags&hFlagWasmExport != 0 {
+							l.WasmExports = append(l.WasmExports, gi)
+						}
+					}
+					if w.align != 0 && w.align > l.SymAlign(gi) {
+						l.SetSymAlign(gi, w.align)
+					}
+				}
+				rSymsH[j] = gi
+			}
+		}
+		// nonPkgDef
 		st.preloadSyms(r, nonPkgDef)
 	}
 	for _, vr := range st.linknameVarRefs {
 		l.checkLinkname(vr.pkg, vr.name, vr.sym)
 	}
-	l.nhashedsyms = len(st.hashed64Syms) + len(st.hashedSyms)
-	for _, r := range l.objs[goObjStart:] {
-		loadObjRefs(l, r, arch)
+	l.nhashedsyms = st.hashed64Syms.count + totalHashedUnique
+
+	// Parallel loadObjRefs: populate r.pkg and resolve existing non-package refs
+	// read-only in parallel, then serially create only the rare missing external refs
+	// in exact object order, then apply RefFlags in parallel.
+	type missingRef struct {
+		li         uint32
+		name       string
+		v          int
+		checkLink  bool
+		local      bool
+		usedInIfc  bool
 	}
+	missing := make([][]missingRef, len(objs))
+	nRefWorkers := runtime.GOMAXPROCS(0)
+	if nRefWorkers > 16 {
+		nRefWorkers = 16
+	}
+	if nRefWorkers < 1 {
+		nRefWorkers = 1
+	}
+	{
+		var nextObj atomic.Int64
+		var rwg sync.WaitGroup
+		rwg.Add(nRefWorkers)
+		for rw := 0; rw < nRefWorkers; rw++ {
+			go func() {
+				defer rwg.Done()
+				for {
+					oi := int(nextObj.Add(1) - 1)
+					if oi >= len(objs) {
+						break
+					}
+					r := objs[oi]
+					ndef := uint32(r.NAlldef())
+					fromAsm := r.FromAssembly()
+					var miss []missingRef
+					for i, n := uint32(0), uint32(r.NNonpkgref()); i < n; i++ {
+						osym := r.Sym(ndef + i)
+						name := osym.Name(r.Reader)
+						v := abiToVer(osym.ABI(), r.version)
+						chk := osym.IsLinkname() || osym.IsLinknameStd() || fromAsm
+						loc := osym.Local()
+						uif := osym.UsedInIface()
+						gi := l.Lookup(name, v)
+						if gi == 0 {
+							miss = append(miss, missingRef{
+								li:        ndef + i,
+								name:      name,
+								v:         v,
+								checkLink: chk,
+								local:     loc,
+								usedInIfc: uif,
+							})
+							continue
+						}
+						r.syms[ndef+i] = gi
+						if chk {
+							l.checkLinkname(r, name, gi)
+						}
+						if loc {
+							l.TryMarkLocal(gi)
+						}
+						if uif {
+							l.TryMarkUsedInIface(gi)
+						}
+					}
+					if len(miss) > 0 {
+						missing[oi] = miss
+					}
+					npkg := r.NPkg()
+					r.pkg = make([]uint32, npkg)
+					for i := 1; i < npkg; i++ {
+						pkg := r.Pkg(i)
+						objidx, ok := l.objByPkg[pkg]
+						if !ok {
+							log.Fatalf("%v: reference to nonexistent package %s", r.unit.Lib, pkg)
+						}
+						r.pkg[i] = objidx
+					}
+				}
+			}()
+		}
+		rwg.Wait()
+
+		// Deterministic serial creation for missing external refs only.
+		for oi, miss := range missing {
+			if len(miss) == 0 {
+				continue
+			}
+			r := objs[oi]
+			for _, m := range miss {
+				gi := l.LookupOrCreateSym(m.name, m.v)
+				r.syms[m.li] = gi
+				if m.checkLink {
+					l.checkLinkname(r, m.name, gi)
+				}
+				if m.local {
+					l.SetAttrLocal(gi, true)
+				}
+				if m.usedInIfc {
+					l.SetAttrUsedInIface(gi, true)
+				}
+			}
+		}
+
+		// Parallel RefFlags pass now that all r.syms and r.pkg are populated.
+		nextObj.Store(0)
+		rwg.Add(nRefWorkers)
+		for rw := 0; rw < nRefWorkers; rw++ {
+			go func() {
+				defer rwg.Done()
+				for {
+					oi := int(nextObj.Add(1) - 1)
+					if oi >= len(objs) {
+						break
+					}
+					r := objs[oi]
+					for i, n := 0, r.NRefFlags(); i < n; i++ {
+						rf := r.RefFlags(i)
+						gi := l.resolve(r, rf.Sym())
+						if rf.Flag2()&goobj.SymFlagUsedInIface != 0 {
+							l.TryMarkUsedInIface(gi)
+						}
+					}
+				}
+			}()
+		}
+		rwg.Wait()
+	}
+
 	for _, sf := range l.sizeFixups {
 		pp := l.cloneToExternal(sf.sym)
 		pp.size = int64(sf.size)
