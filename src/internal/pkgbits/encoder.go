@@ -32,6 +32,9 @@ type PkgEncoder struct {
 	// syncFrames is the number of frames to write at each sync
 	// marker. A negative value means sync markers are omitted.
 	syncFrames int
+
+	// hdrBuf is a reusable scratch buffer for Flush's relocation header.
+	hdrBuf bytes.Buffer
 }
 
 // SyncMarkers reports whether pw uses sync markers.
@@ -78,6 +81,18 @@ func (pw *PkgEncoder) DumpTo(out0 io.Writer) (fingerprint [8]byte) {
 	for _, elems := range &pw.elems {
 		sum += uint32(len(elems))
 		writeUint32(sum)
+	}
+
+	// Pre-grow strings.Builder destination to avoid repeated doubling copies.
+	if sb, ok := out0.(*strings.Builder); ok {
+		var totalElems, totalBytes int
+		for _, elems := range &pw.elems {
+			totalElems += len(elems)
+			for _, elem := range elems {
+				totalBytes += len(elem)
+			}
+		}
+		sb.Grow(4*totalElems + totalBytes + 16)
 	}
 
 	// TODO(markfreeman): Use delta encoding to store element ends and inflate
@@ -155,6 +170,7 @@ type Encoder struct {
 	Data     bytes.Buffer // accumulated element bitstream data
 
 	encodingRelocHeader bool
+	relocTracked        int
 
 	k   SectionKind
 	Idx RelElemIdx // index within relocation section
@@ -162,12 +178,6 @@ type Encoder struct {
 
 // Flush finalizes the element's bitstream and returns its [RelElemIdx].
 func (w *Encoder) Flush() RelElemIdx {
-	var sb strings.Builder
-
-	// Backup the data so we write the relocations at the front.
-	var tmp bytes.Buffer
-	io.Copy(&tmp, &w.Data)
-
 	// TODO(mdempsky): Consider writing these out separately so they're
 	// easier to strip, along with function bodies, so that we can prune
 	// down to just the data that's relevant to go/types.
@@ -175,6 +185,13 @@ func (w *Encoder) Flush() RelElemIdx {
 		panic("encodingRelocHeader already true; recursive flush?")
 	}
 	w.encodingRelocHeader = true
+
+	// Swap w.Data with w.p.hdrBuf so we encode the relocation header without
+	// allocating a temporary buffer or invoking io.Copy.
+	data := w.Data
+	w.Data = w.p.hdrBuf
+	w.Data.Reset()
+
 	w.Sync(SyncRelocs)
 	w.Len(len(w.Relocs))
 	for _, rEnt := range w.Relocs {
@@ -183,10 +200,16 @@ func (w *Encoder) Flush() RelElemIdx {
 		w.Len(int(rEnt.Idx))
 	}
 
-	io.Copy(&sb, &w.Data)
-	io.Copy(&sb, &tmp)
+	hdrBytes := w.Data.Bytes()
+	dataBytes := data.Bytes()
+	var sb strings.Builder
+	sb.Grow(len(hdrBytes) + len(dataBytes))
+	sb.Write(hdrBytes)
+	sb.Write(dataBytes)
 	w.p.elems[w.k][w.Idx] = sb.String()
 
+	w.p.hdrBuf = w.Data
+	w.Data = bytes.Buffer{}
 	return w.Idx
 }
 
@@ -197,6 +220,10 @@ func (w *Encoder) checkErr(err error) {
 }
 
 func (w *Encoder) rawUvarint(x uint64) {
+	if x < 0x80 {
+		_ = w.Data.WriteByte(byte(x))
+		return
+	}
 	var buf [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(buf[:], x)
 	_, err := w.Data.Write(buf[:n])
@@ -215,14 +242,27 @@ func (w *Encoder) rawVarint(x int64) {
 
 func (w *Encoder) rawReloc(k SectionKind, idx RelElemIdx) int {
 	e := RefTableEntry{k, idx}
-	if w.RelocMap != nil {
-		if i, ok := w.RelocMap[e]; ok {
-			return int(i)
+	if w.RelocMap == nil && len(w.Relocs) == w.relocTracked && len(w.Relocs) < 8 {
+		for i, existing := range w.Relocs {
+			if existing == e {
+				return i
+			}
 		}
-	} else {
-		w.RelocMap = make(map[RefTableEntry]uint32)
+		i := len(w.Relocs)
+		w.Relocs = append(w.Relocs, e)
+		w.relocTracked = len(w.Relocs)
+		return i
 	}
-
+	if w.RelocMap == nil {
+		m := make(map[RefTableEntry]uint32, max(16, w.relocTracked*2))
+		for j := 0; j < w.relocTracked; j++ {
+			m[w.Relocs[j]] = uint32(j)
+		}
+		w.RelocMap = m
+	}
+	if i, ok := w.RelocMap[e]; ok {
+		return int(i)
+	}
 	i := len(w.Relocs)
 	w.RelocMap[e] = uint32(i)
 	w.Relocs = append(w.Relocs, e)

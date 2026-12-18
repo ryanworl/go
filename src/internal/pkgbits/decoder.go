@@ -231,11 +231,75 @@ func (pr *PkgDecoder) TempDecoderRaw(k SectionKind, idx RelElemIdx) Decoder {
 
 // A Decoder provides methods for decoding an individual element's
 // bitstream data.
+// StringReader is a lightweight string cursor for Decoder.
+type StringReader struct {
+	s string
+	i int
+}
+
+func (r *StringReader) Reset(s string) {
+	r.s = s
+	r.i = 0
+}
+
+func (r *StringReader) Read(p []byte) (int, error) {
+	if r.i >= len(r.s) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.s[r.i:])
+	r.i += n
+	return n, nil
+}
+
+func (r *StringReader) WriteTo(w io.Writer) (int64, error) {
+	if r.i >= len(r.s) {
+		return 0, nil
+	}
+	s := r.s[r.i:]
+	m, err := io.WriteString(w, s)
+	r.i += m
+	if m != len(s) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return int64(m), err
+}
+
+func (r *StringReader) ReadByte() (byte, error) {
+	if r.i >= len(r.s) {
+		return 0, io.EOF
+	}
+	b := r.s[r.i]
+	r.i++
+	return b, nil
+}
+
+func (r *StringReader) Seek(offset int64, whence int) (int64, error) {
+	if whence == io.SeekCurrent && offset == 0 {
+		return int64(r.i), nil
+	}
+	var abs int64
+	switch whence {
+	case io.SeekStart:
+		abs = offset
+	case io.SeekCurrent:
+		abs = int64(r.i) + offset
+	case io.SeekEnd:
+		abs = int64(len(r.s)) + offset
+	default:
+		return 0, errors.New("pkgbits.StringReader.Seek: invalid whence")
+	}
+	if abs < 0 {
+		return 0, errors.New("pkgbits.StringReader.Seek: negative position")
+	}
+	r.i = int(abs)
+	return abs, nil
+}
+
 type Decoder struct {
 	common *PkgDecoder
 
 	Relocs []RefTableEntry
-	Data   strings.Reader
+	Data   StringReader
 
 	k   SectionKind
 	Idx RelElemIdx
@@ -248,26 +312,38 @@ func (r *Decoder) checkErr(err error) {
 }
 
 func (r *Decoder) rawUvarint() uint64 {
+	if r.Data.i < len(r.Data.s) {
+		if b := r.Data.s[r.Data.i]; b < 0x80 {
+			r.Data.i++
+			return uint64(b)
+		}
+	}
+	return r.rawUvarintSlow()
+}
+
+func (r *Decoder) rawUvarintSlow() uint64 {
 	x, err := readUvarint(&r.Data)
 	r.checkErr(err)
 	return x
 }
 
-// readUvarint is a type-specialized copy of encoding/binary.ReadUvarint.
-// This avoids the interface conversion and thus has better escape properties,
-// which flows up the stack.
-func readUvarint(r *strings.Reader) (uint64, error) {
+func readUvarint(r *StringReader) (uint64, error) {
 	var x uint64
 	var s uint
+	str := r.s
+	pos := r.i
 	for i := 0; i < binary.MaxVarintLen64; i++ {
-		b, err := r.ReadByte()
-		if err != nil {
-			if i > 0 && err == io.EOF {
-				err = io.ErrUnexpectedEOF
+		if pos >= len(str) {
+			r.i = pos
+			if i > 0 {
+				return x, io.ErrUnexpectedEOF
 			}
-			return x, err
+			return x, io.EOF
 		}
+		b := str[pos]
+		pos++
 		if b < 0x80 {
+			r.i = pos
 			if i == binary.MaxVarintLen64-1 && b > 1 {
 				return x, overflow
 			}
@@ -276,6 +352,7 @@ func readUvarint(r *strings.Reader) (uint64, error) {
 		x |= uint64(b&0x7f) << s
 		s += 7
 	}
+	r.i = pos
 	return x, overflow
 }
 
