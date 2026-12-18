@@ -39,6 +39,7 @@ import (
 	"cmd/link/internal/loader"
 	"cmd/link/internal/loadpe"
 	"cmd/link/internal/sym"
+	"cmp"
 	"compress/zlib"
 	"debug/elf"
 	"encoding/binary"
@@ -47,6 +48,8 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -199,17 +202,19 @@ func (st *relocSymState) relocsym(s loader.Sym, P []byte) {
 	}
 	target := st.target
 	syms := st.syms
+	symVal := ldr.SymValue(s)
+	isLittleEndian := target.Arch.ByteOrder == binary.LittleEndian
+	isPPC64OrS390X := target.IsPPC64() || target.IsS390X()
+	isS390X := target.IsS390X()
+	checkDynimport := !target.IsAIX() && !target.IsDarwin() && !target.IsElf() && !target.IsWindows()
 	nExtReloc := 0 // number of external relocations
 	for ri := 0; ri < relocs.Count(); ri++ {
 		r := relocs.At(ri)
 		off := r.Off()
 		siz := int32(r.Siz())
-		rs := r.Sym()
-		rt := r.Type()
-		weak := r.Weak()
 		if off < 0 || off+siz > int32(len(P)) {
 			rname := ""
-			if rs != 0 {
+			if rs := r.Sym(); rs != 0 {
 				rname = ldr.SymName(rs)
 			}
 			st.err.Errorf(s, "invalid relocation %s: %d+%d not in [%d,%d)", rname, off, siz, 0, len(P))
@@ -218,6 +223,12 @@ func (st *relocSymState) relocsym(s loader.Sym, P []byte) {
 		if siz == 0 { // informational relocation - no work to do
 			continue
 		}
+		rs := r.FastSym()
+		if rs == 0 {
+			rs = r.Sym()
+		}
+		rt := r.Type()
+		weak := r.Weak()
 
 		var rst sym.SymKind
 		if rs != 0 {
@@ -253,7 +264,7 @@ func (st *relocSymState) relocsym(s loader.Sym, P []byte) {
 		// We need to be able to reference dynimport symbols when linking against
 		// shared libraries, and dynamic-linking platforms (AIX, Darwin, ELF, Windows)
 		// reference libc/DLL imports directly from runtime and runtime/cgo.
-		if !target.IsAIX() && !target.IsDarwin() && !target.IsElf() && !target.IsWindows() && rs != 0 && rst == sym.SDYNIMPORT && !target.IsDynlinkingGo() && !ldr.AttrSubSymbol(rs) {
+		if checkDynimport && rs != 0 && rst == sym.SDYNIMPORT && !target.IsDynlinkingGo() && !ldr.AttrSubSymbol(rs) {
 			st.err.Errorf(s, "unhandled relocation for %s (type %d (%s) rtype %d (%s))", ldr.SymName(rs), rst, rst, rt, sym.RelocName(target.Arch, rt))
 		}
 		if rs != 0 && rst != sym.STLSBSS && !weak && rt != objabi.R_METHODOFF && !ldr.AttrReachable(rs) {
@@ -261,12 +272,12 @@ func (st *relocSymState) relocsym(s loader.Sym, P []byte) {
 		}
 
 		var rv sym.RelocVariant
-		if target.IsPPC64() || target.IsS390X() {
+		if isPPC64OrS390X {
 			rv = ldr.RelocVariant(s, ri)
 		}
 
 		// TODO(mundaym): remove this special case - see issue 14218.
-		if target.IsS390X() {
+		if isS390X {
 			switch rt {
 			case objabi.R_PCRELDBL:
 				rt = objabi.R_PCREL
@@ -585,7 +596,7 @@ func (st *relocSymState) relocsym(s loader.Sym, P []byte) {
 				o = ldr.SymValue(rs)
 			}
 
-			o += r.Add() - (ldr.SymValue(s) + int64(off) + int64(siz))
+			o += r.Add() - (symVal + int64(off) + int64(siz))
 		case objabi.R_SIZE:
 			o = ldr.SymSize(rs) + r.Add()
 
@@ -606,7 +617,7 @@ func (st *relocSymState) relocsym(s loader.Sym, P []byte) {
 			o = ldr.SymValue(rs) + r.Add() - ldr.SymValue(syms.GOT)
 		}
 
-		if target.IsPPC64() || target.IsS390X() {
+		if isPPC64OrS390X {
 			if rv != sym.RV_NONE {
 				o = thearch.Archrelocvariant(target, ldr, r, rv, s, o, P)
 			}
@@ -623,16 +634,28 @@ func (st *relocSymState) relocsym(s loader.Sym, P []byte) {
 			} else if o != int64(int16(o)) && o != int64(uint16(o)) {
 				st.err.Errorf(s, "non-pc-relative relocation %s address for %s is too big: %#x", rt, ldr.SymName(rs), uint64(o))
 			}
-			target.Arch.ByteOrder.PutUint16(P[off:], uint16(o))
+			if isLittleEndian {
+				binary.LittleEndian.PutUint16(P[off:], uint16(o))
+			} else {
+				target.Arch.ByteOrder.PutUint16(P[off:], uint16(o))
+			}
 		case 4:
 			if (rt == objabi.R_PCREL || rt == objabi.R_CALL) && o != int64(int32(o)) {
 				st.err.Errorf(s, "pc-relative relocation %s address for %s is too big: %#x", rt, ldr.SymName(rs), o)
 			} else if o != int64(int32(o)) && o != int64(uint32(o)) {
 				st.err.Errorf(s, "non-pc-relative relocation %s address for %s is too big: %#x", rt, ldr.SymName(rs), uint64(o))
 			}
-			target.Arch.ByteOrder.PutUint32(P[off:], uint32(o))
+			if isLittleEndian {
+				binary.LittleEndian.PutUint32(P[off:], uint32(o))
+			} else {
+				target.Arch.ByteOrder.PutUint32(P[off:], uint32(o))
+			}
 		case 8:
-			target.Arch.ByteOrder.PutUint64(P[off:], uint64(o))
+			if isLittleEndian {
+				binary.LittleEndian.PutUint64(P[off:], uint64(o))
+			} else {
+				target.Arch.ByteOrder.PutUint64(P[off:], uint64(o))
+			}
 		}
 	}
 	if target.IsExternal() {
@@ -1681,24 +1704,77 @@ func (ctxt *Link) dodata(symGroupType []sym.SymKind) {
 	// Collect data symbols by type into data.
 	state := dodataState{ctxt: ctxt, symGroupType: symGroupType}
 	ldr := ctxt.loader
-	for s := loader.Sym(1); s < loader.Sym(ldr.NSym()); s++ {
-		if !ldr.AttrReachable(s) || ldr.AttrSpecial(s) || ldr.AttrSubSymbol(s) ||
-			!ldr.TopLevelSym(s) {
-			continue
+	{
+		nsym := ldr.NSym()
+		nWorkers := runtime.GOMAXPROCS(0)
+		if nWorkers > 16 {
+			nWorkers = 16
 		}
-
-		st := state.symType(s)
-
-		if st <= sym.STEXTEND || st >= sym.SFirstUnallocated {
-			continue
+		if nWorkers < 2 || nsym < 4096 {
+			for s := loader.Sym(1); s < loader.Sym(nsym); s++ {
+				if !ldr.AttrReachable(s) || ldr.AttrSpecial(s) || ldr.AttrSubSymbol(s) ||
+					!ldr.TopLevelSym(s) {
+					continue
+				}
+				st := state.symType(s)
+				if st <= sym.STEXTEND || st >= sym.SFirstUnallocated {
+					continue
+				}
+				state.data[st] = append(state.data[st], s)
+				if ldr.AttrOnList(s) {
+					log.Fatalf("symbol %s listed multiple times", ldr.SymName(s))
+				}
+				ldr.SetAttrOnList(s, true)
+			}
+		} else {
+			// 32-symbol-aligned chunks keep SetAttrOnList bitmap words strictly disjoint.
+			chunk := (((nsym + nWorkers - 1) / nWorkers) + 31) &^ 31
+			nChunks := (nsym + chunk - 1) / chunk
+			part := make([][sym.SXREF][]loader.Sym, nChunks)
+			var wg sync.WaitGroup
+			wg.Add(nChunks)
+			for c := range nChunks {
+				go func(c int) {
+					defer wg.Done()
+					lo := c * chunk
+					if lo == 0 {
+						lo = 1
+					}
+					hi := min((c+1)*chunk, nsym)
+					local := &part[c]
+					for s := loader.Sym(lo); s < loader.Sym(hi); s++ {
+						if !ldr.AttrReachable(s) || ldr.AttrSpecial(s) || ldr.AttrSubSymbol(s) ||
+							!ldr.TopLevelSym(s) {
+							continue
+						}
+						st := state.symType(s)
+						if st <= sym.STEXTEND || st >= sym.SFirstUnallocated {
+							continue
+						}
+						local[st] = append(local[st], s)
+						if ldr.AttrOnList(s) {
+							log.Fatalf("symbol %s listed multiple times", ldr.SymName(s))
+						}
+						ldr.SetAttrOnList(s, true)
+					}
+				}(c)
+			}
+			wg.Wait()
+			for st := sym.STEXTEND + 1; st < sym.SFirstUnallocated; st++ {
+				total := 0
+				for c := range nChunks {
+					total += len(part[c][st])
+				}
+				if total == 0 {
+					continue
+				}
+				dst := make([]loader.Sym, 0, total)
+				for c := range nChunks {
+					dst = append(dst, part[c][st]...)
+				}
+				state.data[st] = dst
+			}
 		}
-		state.data[st] = append(state.data[st], s)
-
-		// Similarly with checking the onlist attr.
-		if ldr.AttrOnList(s) {
-			log.Fatalf("symbol %s listed multiple times", ldr.SymName(s))
-		}
-		ldr.SetAttrOnList(s, true)
 	}
 
 	// SEH symbols are tracked in side lists (sehp.pdata/xdata), so make
@@ -2363,9 +2439,107 @@ type symNameSize struct {
 	typeStr    string
 }
 
+type dodataSymSize struct {
+	sz  int64
+	sym loader.Sym
+}
+
 func (state *dodataState) dodataSect(ctxt *Link, symn sym.SymKind, syms []loader.Sym) (result []loader.Sym, maxAlign int32) {
 	var head, tail, zerobase loader.Sym
 	ldr := ctxt.loader
+
+	// Fast path for the common size-sorted sections: use a 16-byte pointer-free
+	// struct so fill and slices.SortFunc have zero GC write barriers and 4x better
+	// cache density than symNameSize.
+	if symn != sym.STYPE && symn != sym.SELFGOT && symn != sym.SPCLNTAB {
+		sl := make([]dodataSymSize, len(syms))
+		checkHeadTail := (ctxt.DynlinkingGo() && ctxt.HeadType == objabi.Hdarwin) || (ctxt.HeadType == objabi.Haix && ctxt.LinkMode == LinkExternal)
+		checkAIXTypes := !checkHeadTail && ctxt.HeadType == objabi.Haix
+		for k, s := range syms {
+			ss := ldr.SymSize(s)
+			sl[k] = dodataSymSize{sz: ss, sym: s}
+			ds := int64(len(ldr.Data(s)))
+			if ss < ds || ss < 0 || ss > cutoff {
+				switch {
+				case ss < ds:
+					ctxt.Errorf(s, "initialize bounds (%d < %d)", ss, ds)
+				case ss < 0:
+					ctxt.Errorf(s, "negative size (%d bytes)", ss)
+				case ss > cutoff:
+					ctxt.Errorf(s, "symbol too large (%d bytes)", ss)
+				}
+			}
+			if checkHeadTail {
+				switch ldr.SymName(s) {
+				case "runtime.text", "runtime.bss", "runtime.data", "runtime.types", "runtime.rodata",
+					"runtime.noptrdata", "runtime.noptrbss":
+					head = s
+				case "runtime.etext", "runtime.ebss", "runtime.edata", "runtime.etypes", "runtime.erodata",
+					"runtime.enoptrdata", "runtime.enoptrbss":
+					tail = s
+				}
+			} else if checkAIXTypes && ldr.SymName(s) == "runtime.types" {
+				head = s
+			}
+		}
+		zerobase = ldr.Lookup("runtime.zerobase", 0)
+		if zerobase != 0 && state.symType(zerobase) != symn {
+			zerobase = 0
+		}
+		cmpSymSize := func(a, b dodataSymSize) int {
+			if a.sz != b.sz {
+				return cmp.Compare(a.sz, b.sz)
+			}
+			return cmp.Compare(a.sym, b.sym)
+		}
+		if head == 0 && tail == 0 && zerobase == 0 {
+			slices.SortFunc(sl, cmpSymSize)
+		} else {
+			slices.SortFunc(sl, func(a, b dodataSymSize) int {
+				si, sj := a.sym, b.sym
+				if si == sj {
+					return 0
+				}
+				if head != 0 || tail != 0 {
+					if si == head || sj == tail {
+						return -1
+					}
+					if sj == head || si == tail {
+						return +1
+					}
+				}
+				if si == zerobase {
+					if b.sz != 0 {
+						return -1
+					}
+					return +1
+				}
+				if sj == zerobase {
+					if a.sz == 0 {
+						return -1
+					}
+					return +1
+				}
+				if a.sz != b.sz {
+					return cmp.Compare(a.sz, b.sz)
+				}
+				return cmp.Compare(si, sj)
+			})
+		}
+		syms = syms[:0]
+		for k := range sl {
+			s := sl[k].sym
+			if s != head && s != tail {
+				align := symalign(ldr, s)
+				if maxAlign < align {
+					maxAlign = align
+				}
+			}
+			syms = append(syms, s)
+		}
+		return syms, maxAlign
+	}
+
 	sl := make([]symNameSize, len(syms))
 
 	// For ppc64, we want to interleave the .got and .toc sections
@@ -2412,41 +2586,44 @@ func (state *dodataState) dodataSect(ctxt *Link, symn sym.SymKind, syms []loader
 	}
 	zerobase = ldr.Lookup("runtime.zerobase", 0)
 
-	sortHeadTail := func(si, sj loader.Sym) (less bool, matched bool) {
-		switch {
-		case si == head, sj == tail:
-			return true, true
-		case sj == head, si == tail:
-			return false, true
+	cmpHeadTail := func(si, sj loader.Sym) int {
+		if si == sj {
+			return 0
 		}
-		return false, false
+		if si == head || sj == tail {
+			return -1
+		}
+		if sj == head || si == tail {
+			return +1
+		}
+		return 0
 	}
 
-	sortFn := func(i, j int) bool {
-		si, sj := sl[i].sym, sl[j].sym
-		isz, jsz := sl[i].sz, sl[j].sz
-		if ret, matched := sortHeadTail(si, sj); matched {
-			return ret
+	cmpFn := func(a, b symNameSize) int {
+		si, sj := a.sym, b.sym
+		if c := cmpHeadTail(si, sj); c != 0 {
+			return c
 		}
 		if sortBySize {
-			switch {
-			// put zerobase right after all the zero-sized symbols,
-			// so zero-sized symbols have the same address as zerobase.
-			case si == zerobase:
-				return jsz != 0 // zerobase < nonzero-sized, zerobase > zero-sized
-			case sj == zerobase:
-				return isz == 0 // 0-sized < zerobase, nonzero-sized > zerobase
-			case isz != jsz:
-				return isz < jsz
+			if si == zerobase && sj != zerobase {
+				if b.sz != 0 {
+					return -1
+				}
+				return +1
 			}
-		} else {
-			iname := sl[i].name
-			jname := sl[j].name
-			if iname != jname {
-				return iname < jname
+			if sj == zerobase && si != zerobase {
+				if a.sz == 0 {
+					return -1
+				}
+				return +1
 			}
+			if a.sz != b.sz {
+				return cmp.Compare(a.sz, b.sz)
+			}
+		} else if a.name != b.name {
+			return cmp.Compare(a.name, b.name)
 		}
-		return si < sj // break ties by symbol number
+		return cmp.Compare(si, sj) // break ties by symbol number
 	}
 
 	// Perform the sort.
@@ -2466,60 +2643,84 @@ func (state *dodataState) dodataSect(ctxt *Link, symn sym.SymKind, syms []loader
 		// Pre-compute per-symbol sort keys into sl so the comparison
 		// function does only field reads instead of map lookups and
 		// loader dispatches on every call.
-		for k := range sl {
-			s := sl[k].sym
-			sl[k].isItab = ldr.IsItab(s)
-			if !sl[k].isItab {
-				sl[k].isTypelink = ldr.IsTypelink(s)
-				if sl[k].isTypelink {
-					sl[k].typeStr = decodetypeStr(ldr, ctxt.Arch, s)
+		if len(sl) >= 2048 && runtime.GOMAXPROCS(0) >= 4 {
+			nw := min(runtime.GOMAXPROCS(0), 8)
+			ch := (len(sl) + nw - 1) / nw
+			var twg sync.WaitGroup
+			twg.Add(nw)
+			for w := range nw {
+				go func(w int) {
+					defer twg.Done()
+					lo := w * ch
+					hi := min(lo+ch, len(sl))
+					for k := lo; k < hi; k++ {
+						s := sl[k].sym
+						sl[k].isItab = ldr.IsItab(s)
+						if !sl[k].isItab {
+							sl[k].isTypelink = ldr.IsTypelink(s)
+							if sl[k].isTypelink {
+								sl[k].typeStr = decodetypeStr(ldr, ctxt.Arch, s)
+							}
+						}
+					}
+				}(w)
+			}
+			twg.Wait()
+		} else {
+			for k := range sl {
+				s := sl[k].sym
+				sl[k].isItab = ldr.IsItab(s)
+				if !sl[k].isItab {
+					sl[k].isTypelink = ldr.IsTypelink(s)
+					if sl[k].isTypelink {
+						sl[k].typeStr = decodetypeStr(ldr, ctxt.Arch, s)
+					}
 				}
 			}
 		}
 
-		sort.Slice(sl, func(i, j int) bool {
-			si, sj := sl[i].sym, sl[j].sym
+		slices.SortFunc(sl, func(a, b symNameSize) int {
+			si, sj := a.sym, b.sym
+			if si == sj {
+				return 0
+			}
 
 			// Sort head and tail regardless of typelink.
-			if ret, matched := sortHeadTail(si, sj); matched {
-				return ret
+			if c := cmpHeadTail(si, sj); c != 0 {
+				return c
 			}
 			if typeStar != 0 {
 				// type:* comes first, after runtime.types
 				if si == typeStar {
-					return true
-				} else if sj == typeStar {
-					return false
+					return -1
+				}
+				if sj == typeStar {
+					return +1
 				}
 			}
 
-			iIsType := !sl[i].isItab
-			jIsType := !sl[j].isItab
+			iIsType := !a.isItab
+			jIsType := !b.isItab
 			if iIsType && jIsType {
-				iIsTypelink := sl[i].isTypelink
-				jIsTypelink := sl[j].isTypelink
-
-				if iIsTypelink && jIsTypelink {
+				if a.isTypelink && b.isTypelink {
 					// typelink symbols sort by type string
-					return sl[i].typeStr < sl[j].typeStr
-				} else if iIsTypelink {
-					// typelink < non-typelink
-					return true
-				} else if jIsTypelink {
-					// non-typelink > typelink
-					return false
+					return cmp.Compare(a.typeStr, b.typeStr)
+				}
+				if a.isTypelink {
+					return -1
+				}
+				if b.isTypelink {
+					return +1
 				}
 			} else if iIsType {
-				// type < itab
-				return true
+				return -1
 			} else if jIsType {
-				// itab > type
-				return false
+				return +1
 			}
 
 			// Otherwise, within non-typelink types and itabs,
 			// sort by size as usual.
-			return sortFn(i, j)
+			return cmpFn(a, b)
 		})
 
 		// Find the end of the typelink descriptors.
@@ -2587,7 +2788,7 @@ func (state *dodataState) dodataSect(ctxt *Link, symn sym.SymKind, syms []loader
 		}
 
 	default:
-		sort.Slice(sl, sortFn)
+		slices.SortFunc(sl, cmpFn)
 	}
 
 	// Set alignment, construct result
@@ -3419,7 +3620,6 @@ func (ctxt *Link) layout(order []*sym.Segment) uint64 {
 	return prev.Fileoff + prev.Filelen
 }
 
-// add a trampoline with symbol s (to be laid down after the current function)
 func (ctxt *Link) AddTramp(s *loader.SymbolBuilder, typ sym.SymKind) {
 	s.SetType(typ)
 	s.SetReachable(true)

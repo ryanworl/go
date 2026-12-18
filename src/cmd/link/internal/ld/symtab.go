@@ -39,7 +39,9 @@ import (
 	"fmt"
 	"internal/buildcfg"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 )
 
 // Symbol table.
@@ -47,8 +49,9 @@ import (
 func putelfstr(s string) int {
 	if len(elfstrdat) == 0 {
 		// first entry must be empty string
-		elfstrdat = append(elfstrdat, 0)
-		elfstroff = map[string]int{"": 0}
+		elfstrdat = make([]byte, 1, 2<<20)
+		elfstroff = make(map[string]int, 65536)
+		elfstroff[""] = 0
 	}
 	if off, ok := elfstroff[s]; ok {
 		return off
@@ -63,20 +66,28 @@ func putelfstr(s string) int {
 
 func putelfsyment(out *OutBuf, off int, addr int64, size int64, info uint8, shndx elf.SectionIndex, other int) {
 	if elf64 {
-		out.Write32(uint32(off))
-		out.Write8(info)
-		out.Write8(uint8(other))
-		out.Write16(uint16(shndx))
-		out.Write64(uint64(addr))
-		out.Write64(uint64(size))
+		pos, buf := out.writeLoc(ELF64SYMSIZE)
+		b := buf[pos : pos+ELF64SYMSIZE]
+		bo := out.arch.ByteOrder
+		bo.PutUint32(b[0:4], uint32(off))
+		b[4] = info
+		b[5] = uint8(other)
+		bo.PutUint16(b[6:8], uint16(shndx))
+		bo.PutUint64(b[8:16], uint64(addr))
+		bo.PutUint64(b[16:24], uint64(size))
+		out.off += ELF64SYMSIZE
 		symSize += ELF64SYMSIZE
 	} else {
-		out.Write32(uint32(off))
-		out.Write32(uint32(addr))
-		out.Write32(uint32(size))
-		out.Write8(info)
-		out.Write8(uint8(other))
-		out.Write16(uint16(shndx))
+		pos, buf := out.writeLoc(ELF32SYMSIZE)
+		b := buf[pos : pos+ELF32SYMSIZE]
+		bo := out.arch.ByteOrder
+		bo.PutUint32(b[0:4], uint32(off))
+		bo.PutUint32(b[4:8], uint32(addr))
+		bo.PutUint32(b[8:12], uint32(size))
+		b[12] = info
+		b[13] = uint8(other)
+		bo.PutUint16(b[14:16], uint16(shndx))
+		out.off += ELF32SYMSIZE
 		symSize += ELF32SYMSIZE
 	}
 }
@@ -158,14 +169,6 @@ func putelfsym(ctxt *Link, x loader.Sym, typ elf.SymType, curbind elf.SymBind) {
 		}
 	}
 
-	// When dynamically linking, we create Symbols by reading the names from
-	// the symbol tables of the shared libraries and so the names need to
-	// match exactly. Tools like DTrace will have to wait for now.
-	if !ctxt.DynlinkingGo() {
-		// Rewrite · to . for ASCII-only tools like DTrace (sigh)
-		sname = strings.ReplaceAll(sname, "·", ".")
-	}
-
 	if ctxt.DynlinkingGo() && bind == elf.STB_GLOBAL && curbind == elf.STB_LOCAL && ldr.SymType(x).IsText() {
 		// When dynamically linking, we want references to functions defined
 		// in this module to always be to the function object, not to the
@@ -181,6 +184,16 @@ func putelfsym(ctxt *Link, x loader.Sym, typ elf.SymType, curbind elf.SymBind) {
 		return
 	} else if bind != curbind {
 		return
+	}
+
+	// When dynamically linking, we create Symbols by reading the names from
+	// the symbol tables of the shared libraries and so the names need to
+	// match exactly. Tools like DTrace will have to wait for now.
+	if !ctxt.DynlinkingGo() {
+		// Rewrite · to . for ASCII-only tools like DTrace (sigh)
+		if strings.IndexByte(sname, 0xc2) >= 0 {
+			sname = strings.ReplaceAll(sname, "·", ".")
+		}
 	}
 
 	putelfsyment(ctxt.Out, putelfstr(sname), addr, size, elf.ST_INFO(bind, typ), elfshnum, other)
@@ -272,6 +285,117 @@ func genelfsym(ctxt *Link, elfbind elf.SymBind) {
 	}
 }
 
+type elfSymEntry struct {
+	x           loader.Sym
+	name        string
+	addr        int64
+	size        int64
+	info        uint8
+	shndx       elf.SectionIndex
+	other       uint8
+	isLocalCopy bool
+	fallbackTyp elf.SymType // non-zero => call putelfsym serially for error/panic reporting
+}
+
+func prepareElfSym(ctxt *Link, ldr *loader.Loader, x loader.Sym, typ elf.SymType, localOut, globalOut *[]elfSymEntry) {
+	addr := ldr.SymValue(x)
+	size := ldr.SymSize(x)
+
+	xo := x
+	if outer := ldr.OuterSym(x); outer != 0 {
+		xo = outer
+	}
+	xot := ldr.SymType(xo)
+	xosect := ldr.SymSect(xo)
+
+	var elfshnum elf.SectionIndex
+	if xot == sym.SDYNIMPORT || xot == sym.SHOSTOBJ || xot == sym.SUNDEFEXT {
+		elfshnum = elf.SHN_UNDEF
+		size = 0
+	} else {
+		if xosect == nil || xosect.Elfsect == nil {
+			*localOut = append(*localOut, elfSymEntry{x: x, fallbackTyp: typ | 0x80})
+			*globalOut = append(*globalOut, elfSymEntry{x: x, fallbackTyp: typ | 0x80})
+			return
+		}
+		elfshnum = elfShdrShnum(xosect.Elfsect.(*ElfShdr))
+	}
+
+	sname := ldr.SymExtname(x)
+	sname = mangleABIName(ctxt, ldr, x, sname)
+
+	bind := elf.STB_GLOBAL
+	if ldr.IsFileLocal(x) && !isStaticTmp(sname) || ldr.AttrVisibilityHidden(x) || ldr.AttrLocal(x) ||
+		(ldr.IsContentHashed(x) && ldr.SymType(x).IsText()) {
+		bind = elf.STB_LOCAL
+	}
+	if !ctxt.DynlinkingGo() && ctxt.IsExternal() && !ldr.AttrCgoExportStatic(x) && elfshnum != elf.SHN_UNDEF {
+		bind = elf.STB_LOCAL
+	}
+	if ctxt.LinkMode == LinkExternal && elfshnum != elf.SHN_UNDEF {
+		addr -= int64(xosect.Vaddr)
+	}
+	other := uint8(elf.STV_DEFAULT)
+	if ldr.AttrVisibilityHidden(x) {
+		other = uint8(elf.STV_HIDDEN)
+	}
+	if ctxt.IsPPC64() && typ == elf.STT_FUNC && ldr.AttrShared(x) {
+		hasPCrel := buildcfg.GOPPC64 >= 10 && buildcfg.GOOS == "linux"
+		if !hasPCrel && ldr.SymName(x) != "runtime.duffzero" && ldr.SymName(x) != "runtime.duffcopy" {
+			other |= 3 << 5
+		}
+	}
+
+	if ctxt.DynlinkingGo() && bind == elf.STB_GLOBAL && ldr.SymType(x).IsText() {
+		*localOut = append(*localOut, elfSymEntry{
+			x:           x,
+			name:        "local." + sname,
+			addr:        addr,
+			size:        size,
+			info:        elf.ST_INFO(elf.STB_LOCAL, typ),
+			shndx:       elfshnum,
+			other:       other,
+			isLocalCopy: true,
+		})
+	}
+
+	if !ctxt.DynlinkingGo() && strings.IndexByte(sname, 0xc2) >= 0 {
+		sname = strings.ReplaceAll(sname, "·", ".")
+	}
+	ent := elfSymEntry{
+		x:     x,
+		name:  sname,
+		addr:  addr,
+		size:  size,
+		info:  elf.ST_INFO(bind, typ),
+		shndx: elfshnum,
+		other: other,
+	}
+	if bind == elf.STB_LOCAL {
+		*localOut = append(*localOut, ent)
+	} else {
+		*globalOut = append(*globalOut, ent)
+	}
+}
+
+func emitElfSymEntries(ctxt *Link, ldr *loader.Loader, ents []elfSymEntry, curbind elf.SymBind) {
+	out := ctxt.Out
+	for i := range ents {
+		e := &ents[i]
+		if e.fallbackTyp != 0 {
+			putelfsym(ctxt, e.x, e.fallbackTyp&0x7f, curbind)
+			continue
+		}
+		putelfsyment(out, putelfstr(e.name), e.addr, e.size, e.info, e.shndx, int(e.other))
+		if e.isLocalCopy {
+			ldr.SetSymLocalElfSym(e.x, int32(ctxt.numelfsym))
+		} else {
+			ldr.SetSymElfSym(e.x, int32(ctxt.numelfsym))
+		}
+		ctxt.numelfsym++
+	}
+}
+
 func asmElfSym(ctxt *Link) {
 
 	// the first symbol entry is reserved
@@ -286,12 +410,193 @@ func asmElfSym(ctxt *Link) {
 	putelfsyment(ctxt.Out, putelfstr("go.go"), 0, 0, elf.ST_INFO(elf.STB_LOCAL, elf.STT_FILE), elf.SHN_ABS, 0)
 	ctxt.numelfsym++
 
-	bindings := []elf.SymBind{elf.STB_LOCAL, elf.STB_GLOBAL}
-	for _, elfbind := range bindings {
-		if elfbind == elf.STB_GLOBAL {
-			elfglobalsymndx = ctxt.numelfsym
+	ldr := ctxt.loader
+	nsym := ldr.NSym()
+	nWorkers := runtime.GOMAXPROCS(0)
+	if nWorkers > 16 {
+		nWorkers = 16
+	}
+	if nWorkers < 2 || nsym < 4096 {
+		bindings := []elf.SymBind{elf.STB_LOCAL, elf.STB_GLOBAL}
+		for _, elfbind := range bindings {
+			if elfbind == elf.STB_GLOBAL {
+				elfglobalsymndx = ctxt.numelfsym
+			}
+			genelfsym(ctxt, elfbind)
 		}
-		genelfsym(ctxt, elfbind)
+		return
+	}
+
+	// Collect marker text symbols in exact order.
+	var textHead []loader.Sym
+	textHead = append(textHead, ldr.Lookup("runtime.text", 0))
+	for k, sect := range Segtext.Sections[1:] {
+		n := k + 1
+		if sect.Name != ".text" || (ctxt.IsAIX() && ctxt.IsExternal()) {
+			break
+		}
+		s := ldr.Lookup(fmt.Sprintf("runtime.text.%d", n), 0)
+		if s == 0 {
+			break
+		}
+		if !ldr.SymType(s).IsText() {
+			panic("unexpected type for runtime.text symbol")
+		}
+		textHead = append(textHead, s)
+	}
+	var headLocal, headGlobal []elfSymEntry
+	for _, s := range textHead {
+		prepareElfSym(ctxt, ldr, s, elf.STT_FUNC, &headLocal, &headGlobal)
+	}
+
+	var etextLocal, etextGlobal []elfSymEntry
+	if s := ldr.Lookup("runtime.etext", 0); ldr.SymType(s).IsText() {
+		prepareElfSym(ctxt, ldr, s, elf.STT_FUNC, &etextLocal, &etextGlobal)
+	}
+
+	// Prepare ctxt.Textp and [1..nsym) data symbols in a single parallel pass.
+	textLocal := make([][]elfSymEntry, nWorkers)
+	textGlobal := make([][]elfSymEntry, nWorkers)
+	dataLocal := make([][]elfSymEntry, nWorkers)
+	dataGlobal := make([][]elfSymEntry, nWorkers)
+	var fileLocalPanic []loader.Sym
+	var panicMu sync.Mutex
+
+	ntext := len(ctxt.Textp)
+	tChunk := (ntext + nWorkers - 1) / nWorkers
+	dChunk := (nsym + nWorkers - 1) / nWorkers
+	isInternal := ctxt.IsInternal()
+
+	var wg sync.WaitGroup
+	wg.Add(nWorkers)
+	for w := range nWorkers {
+		go func(w int) {
+			defer wg.Done()
+			// Text chunk.
+			ts := w * tChunk
+			te := min(ts+tChunk, ntext)
+			if ts < te {
+				tl := make([]elfSymEntry, 0, 32)
+				tg := make([]elfSymEntry, 0, te-ts)
+				for _, s := range ctxt.Textp[ts:te] {
+					prepareElfSym(ctxt, ldr, s, elf.STT_FUNC, &tl, &tg)
+				}
+				textLocal[w] = tl
+				textGlobal[w] = tg
+			}
+			// Data chunk.
+			ds := w * dChunk
+			if ds == 0 {
+				ds = 1
+			}
+			de := min((w+1)*dChunk, nsym)
+			if ds < de {
+				dl := make([]elfSymEntry, 0, 64)
+				dg := make([]elfSymEntry, 0, (de-ds)/8)
+				for s := loader.Sym(ds); s < loader.Sym(de); s++ {
+					if !ldr.AttrReachable(s) {
+						continue
+					}
+					st := ldr.SymType(s)
+					if st >= sym.SELFRXSECT && st < sym.SFirstUnallocated {
+						typ := elf.STT_OBJECT
+						if st == sym.STLSBSS {
+							if isInternal {
+								continue
+							}
+							typ = elf.STT_TLS
+						}
+						if ldr.AttrNotInSymbolTable(s) {
+							continue
+						}
+						sn := ldr.SymName(s)
+						if sn == "" || sn[0] == '.' {
+							if ldr.IsFileLocal(s) {
+								panicMu.Lock()
+								fileLocalPanic = append(fileLocalPanic, s)
+								panicMu.Unlock()
+								return
+							}
+							continue
+						}
+						prepareElfSym(ctxt, ldr, s, typ, &dl, &dg)
+						continue
+					}
+					if st == sym.SHOSTOBJ || st == sym.SDYNIMPORT || st == sym.SUNDEFEXT {
+						prepareElfSym(ctxt, ldr, s, ldr.SymElfType(s), &dl, &dg)
+					}
+				}
+				dataLocal[w] = dl
+				dataGlobal[w] = dg
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	if len(fileLocalPanic) > 0 {
+		s := fileLocalPanic[0]
+		for _, cand := range fileLocalPanic[1:] {
+			if cand < s {
+				s = cand
+			}
+		}
+		panic(fmt.Sprintf("unexpected file local symbol %d %s<%d>\n",
+			s, ldr.SymName(s), ldr.SymVersion(s)))
+	}
+
+	// Pre-size elfstrdat and elfstroff once to avoid mid-Asmb2 reallocations and map rehashes.
+	{
+		totalSyms := len(headLocal) + len(etextLocal) + len(headGlobal) + len(etextGlobal)
+		totalStrBytes := 0
+		countEnts := func(ents []elfSymEntry) {
+			totalSyms += len(ents)
+			for i := range ents {
+				totalStrBytes += len(ents[i].name) + 1
+			}
+		}
+		countEnts(headLocal)
+		countEnts(etextLocal)
+		countEnts(headGlobal)
+		countEnts(etextGlobal)
+		for w := range nWorkers {
+			countEnts(textLocal[w])
+			countEnts(dataLocal[w])
+			countEnts(textGlobal[w])
+			countEnts(dataGlobal[w])
+		}
+		if len(elfstrdat)+totalStrBytes > cap(elfstrdat) {
+			nbuf := make([]byte, len(elfstrdat), len(elfstrdat)+totalStrBytes+1024)
+			copy(nbuf, elfstrdat)
+			elfstrdat = nbuf
+		}
+		if len(elfstroff) == 0 || totalSyms > 65536 {
+			nm := make(map[string]int, len(elfstroff)+totalSyms+64)
+			for k, v := range elfstroff {
+				nm[k] = v
+			}
+			elfstroff = nm
+		}
+	}
+
+	// Emit STB_LOCAL in exact original order.
+	emitElfSymEntries(ctxt, ldr, headLocal, elf.STB_LOCAL)
+	for w := range nWorkers {
+		emitElfSymEntries(ctxt, ldr, textLocal[w], elf.STB_LOCAL)
+	}
+	emitElfSymEntries(ctxt, ldr, etextLocal, elf.STB_LOCAL)
+	for w := range nWorkers {
+		emitElfSymEntries(ctxt, ldr, dataLocal[w], elf.STB_LOCAL)
+	}
+
+	// Emit STB_GLOBAL in exact original order.
+	elfglobalsymndx = ctxt.numelfsym
+	emitElfSymEntries(ctxt, ldr, headGlobal, elf.STB_GLOBAL)
+	for w := range nWorkers {
+		emitElfSymEntries(ctxt, ldr, textGlobal[w], elf.STB_GLOBAL)
+	}
+	emitElfSymEntries(ctxt, ldr, etextGlobal, elf.STB_GLOBAL)
+	for w := range nWorkers {
+		emitElfSymEntries(ctxt, ldr, dataGlobal[w], elf.STB_GLOBAL)
 	}
 }
 
@@ -499,58 +804,87 @@ func (ctxt *Link) symtab(pcln *pclntab) []sym.SymKind {
 	// in cmd/internal/obj.contentHashSection.
 	nsym := loader.Sym(ldr.NSym())
 	symGroupType := make([]sym.SymKind, nsym)
-	for s := loader.Sym(1); s < nsym; s++ {
-		if (!ctxt.IsExternal() && ldr.IsFileLocal(s) && !ldr.IsFromAssembly(s) && ldr.SymPkg(s) != "") || (ctxt.LinkMode == LinkInternal && ldr.SymType(s) == sym.SCOVERAGE_COUNTER) {
-			ldr.SetAttrNotInSymbolTable(s, true)
-		}
-
-		if !ldr.AttrReachable(s) || ldr.AttrSpecial(s) {
-			continue
-		}
-
-		if ldr.SymType(s) == sym.SNOPTRBSS && strings.HasPrefix(ldr.SymName(s), "type:.gcmask.") {
-			symGroupType[s] = sym.SGCMASK
-			ldr.SetAttrNotInSymbolTable(s, true)
-			ldr.SetCarrierSym(s, symgcmask)
-			continue
-		}
-
-		if ldr.SymType(s) != sym.SRODATA && ldr.SymType(s) != sym.SGOFUNC {
-			continue
-		}
-
-		name := ldr.SymName(s)
-		switch {
-		case strings.HasPrefix(name, "go:string."):
-			symGroupType[s] = sym.SGOSTRING
-			ldr.SetAttrNotInSymbolTable(s, true)
-			ldr.SetCarrierSym(s, symgostring)
-
-		case strings.HasPrefix(name, "runtime.gcbits."):
-			symGroupType[s] = sym.SGCBITS
-			ldr.SetAttrNotInSymbolTable(s, true)
-			ldr.SetCarrierSym(s, symgcbits)
-
-		case strings.HasSuffix(name, "·f"):
-			if !ctxt.DynlinkingGo() {
-				ldr.SetAttrNotInSymbolTable(s, true)
-				ldr.SetCarrierSym(s, symgofunc)
+	{
+		isNotExternal := !ctxt.IsExternal()
+		isInternal := ctxt.LinkMode == LinkInternal
+		notDynlinkingGo := !ctxt.DynlinkingGo()
+		classifyRange := func(lo, hi loader.Sym) {
+			if lo == 0 {
+				lo = 1
 			}
-			symGroupType[s] = sym.SGOFUNC
+			for s := lo; s < hi; s++ {
+				notInSymtab, st, name, isItab := ldr.SymtabClassify(s, isNotExternal, isInternal)
+				if notInSymtab {
+					ldr.SetAttrNotInSymbolTable(s, true)
+				}
+				if st == 0 {
+					continue
+				}
+				if st == sym.SNOPTRBSS {
+					if strings.HasPrefix(name, "type:.gcmask.") {
+						symGroupType[s] = sym.SGCMASK
+						ldr.SetAttrNotInSymbolTable(s, true)
+						ldr.SetCarrierSym(s, symgcmask)
+					}
+					continue
+				}
+				if st != sym.SRODATA && st != sym.SGOFUNC {
+					continue
+				}
+				switch {
+				case strings.HasPrefix(name, "go:string."):
+					symGroupType[s] = sym.SGOSTRING
+					ldr.SetAttrNotInSymbolTable(s, true)
+					ldr.SetCarrierSym(s, symgostring)
 
-		case strings.HasPrefix(name, "type:"):
-			if !ctxt.DynlinkingGo() {
-				ldr.SetAttrNotInSymbolTable(s, true)
-				ldr.SetCarrierSym(s, symtype)
-			}
-			symGroupType[s] = sym.STYPE
+				case strings.HasPrefix(name, "runtime.gcbits."):
+					symGroupType[s] = sym.SGCBITS
+					ldr.SetAttrNotInSymbolTable(s, true)
+					ldr.SetCarrierSym(s, symgcbits)
 
-		case ldr.IsItab(s):
-			if !ctxt.DynlinkingGo() {
-				ldr.SetAttrNotInSymbolTable(s, true)
-				ldr.SetCarrierSym(s, symtype)
+				case strings.HasSuffix(name, "·f"):
+					if notDynlinkingGo {
+						ldr.SetAttrNotInSymbolTable(s, true)
+						ldr.SetCarrierSym(s, symgofunc)
+					}
+					symGroupType[s] = sym.SGOFUNC
+
+				case strings.HasPrefix(name, "type:"):
+					if notDynlinkingGo {
+						ldr.SetAttrNotInSymbolTable(s, true)
+						ldr.SetCarrierSym(s, symtype)
+					}
+					symGroupType[s] = sym.STYPE
+
+				case isItab:
+					if notDynlinkingGo {
+						ldr.SetAttrNotInSymbolTable(s, true)
+						ldr.SetCarrierSym(s, symtype)
+					}
+					symGroupType[s] = sym.STYPE
+				}
 			}
-			symGroupType[s] = sym.STYPE
+		}
+		nWorkers := runtime.GOMAXPROCS(0)
+		if nWorkers > 16 {
+			nWorkers = 16
+		}
+		if nWorkers < 2 || nsym < 4096 {
+			classifyRange(1, nsym)
+		} else {
+			// Align chunks to 32-symbol bitmap word boundaries so SetAttrNotInSymbolTable
+			// touches strictly disjoint uint32 words with zero atomics or races.
+			chunk := (((int(nsym) + nWorkers - 1) / nWorkers) + 31) &^ 31
+			var wg sync.WaitGroup
+			for lo := 0; lo < int(nsym); lo += chunk {
+				hi := min(lo+chunk, int(nsym))
+				wg.Add(1)
+				go func(lo, hi loader.Sym) {
+					defer wg.Done()
+					classifyRange(lo, hi)
+				}(loader.Sym(lo), loader.Sym(hi))
+			}
+			wg.Wait()
 		}
 	}
 
