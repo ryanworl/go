@@ -11,11 +11,14 @@ import (
 	"cmd/link/internal/loader"
 	"cmd/link/internal/sym"
 	"cmp"
+	"encoding/binary"
 	"fmt"
 	"internal/abi"
 	"internal/buildcfg"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"sync"
 	"strings"
 )
 
@@ -237,17 +240,121 @@ func genInlTreeSym(ctxt *Link, cu *sym.CompilationUnit, fi loader.FuncInfo, arch
 	return its
 }
 
-// makeInlSyms returns a map of loader.Sym that are created inlSyms.
-func makeInlSyms(ctxt *Link, funcs []loader.Sym, nameOffsets map[loader.Sym]uint32) map[loader.Sym]loader.Sym {
+// makeInlSyms returns a slice of created inlSyms indexed by position in funcs.
+func makeInlSyms(ctxt *Link, funcs []loader.Sym, nameOffsets map[loader.Sym]uint32) []loader.Sym {
 	ldr := ctxt.loader
-	// Create the inline symbols we need.
-	inlSyms := make(map[loader.Sym]loader.Sym)
-	for _, s := range funcs {
-		if fi := ldr.FuncInfo(s); fi.Valid() {
-			fi.Preload()
-			if fi.NumInlTree() > 0 {
-				inlSyms[s] = genInlTreeSym(ctxt, ldr.SymUnit(s), fi, ctxt.Arch, nameOffsets)
+	inlSyms := make([]loader.Sym, len(funcs))
+	if len(funcs) == 0 {
+		return inlSyms
+	}
+	type inlItem struct {
+		funcIdx int
+		off     int
+		size    int
+	}
+	nWorkers := runtime.GOMAXPROCS(0)
+	if nWorkers > 16 {
+		nWorkers = 16
+	}
+	if len(funcs) < 512 {
+		nWorkers = 1
+	}
+	bo := ctxt.Arch.ByteOrder
+	linkShared := ctxt.linkShared
+
+	items := make([][]inlItem, nWorkers)
+	slabs := make([][]byte, nWorkers)
+	var errMsg string
+	var errOnce sync.Once
+
+	chunk := (len(funcs) + nWorkers - 1) / nWorkers
+	var wg sync.WaitGroup
+	wg.Add(nWorkers)
+	for w := range nWorkers {
+		go func(w int) {
+			defer wg.Done()
+			lo := w * chunk
+			hi := min(lo+chunk, len(funcs))
+			if lo >= hi {
+				return
 			}
+			localItems := make([]inlItem, 0, (hi-lo)/2)
+			slab := make([]byte, 0, (hi-lo)*32)
+			const entrySize = 16
+			for i := lo; i < hi; i++ {
+				s := funcs[i]
+				fi := ldr.FuncInfo(s)
+				if !fi.Valid() {
+					continue
+				}
+				fi.Preload()
+				ninl := int(fi.NumInlTree())
+				if ninl == 0 {
+					continue
+				}
+				off := len(slab)
+				need := ninl * entrySize
+				if cap(slab)-off < need {
+					nextCap := cap(slab) * 2
+					if nextCap < off+need {
+						nextCap = off + need
+					}
+					ns := make([]byte, off, nextCap)
+					copy(ns, slab)
+					slab = ns
+				}
+				slab = slab[:off+need]
+				buf := slab[off : off+need]
+				for j := 0; j < ninl; j++ {
+					call := fi.InlTree(j)
+					nameOff, ok := nameOffsets[call.Func]
+					if !ok {
+						errOnce.Do(func() { errMsg = "couldn't find function name offset" })
+						return
+					}
+					inlFunc := ldr.FuncInfo(call.Func)
+					var funcID abi.FuncID
+					startLine := int32(0)
+					if inlFunc.Valid() {
+						funcID = inlFunc.FuncID()
+						startLine = inlFunc.StartLine()
+					} else if !linkShared {
+						errOnce.Do(func() {
+							errMsg = fmt.Sprintf("inlined function %s missing func info", ldr.SymName(call.Func))
+						})
+						return
+					}
+					b := buf[j*entrySize : (j+1)*entrySize]
+					b[0] = uint8(funcID)
+					b[1], b[2], b[3] = 0, 0, 0
+					bo.PutUint32(b[4:8], nameOff)
+					bo.PutUint32(b[8:12], uint32(call.ParentPC))
+					bo.PutUint32(b[12:16], uint32(startLine))
+				}
+				localItems = append(localItems, inlItem{funcIdx: i, off: off, size: need})
+			}
+			items[w] = localItems
+			slabs[w] = slab
+		}(w)
+	}
+	wg.Wait()
+	if errMsg != "" {
+		panic(errMsg)
+	}
+
+	// Create external symbols serially in exact ascending func order.
+	for w := range nWorkers {
+		slab := slabs[w]
+		for _, it := range items[w] {
+			its := ldr.CreateExtSym("", 0)
+			sb := ldr.MakeSymbolUpdater(its)
+			sb.SetType(sym.SPCLNTAB)
+			ldr.SetAttrReachable(its, true)
+			ldr.SetSymAlign(its, 4)
+			b := slab[it.off : it.off+it.size : it.off+it.size]
+			sb.SetData(b)
+			sb.SetSize(int64(it.size))
+			inlSyms[it.funcIdx] = its
 		}
 	}
 	return inlSyms
@@ -295,11 +402,11 @@ func (state *pclntab) generatePCHeader(ctxt *Link) {
 // function and inlined function.
 func walkFuncs(ctxt *Link, funcs []loader.Sym, f func(loader.Sym)) {
 	ldr := ctxt.loader
-	seen := make(map[loader.Sym]struct{})
+	seen := loader.MakeBitmap(ldr.NSym())
 	for _, s := range funcs {
-		if _, ok := seen[s]; !ok {
+		if !seen.Has(s) {
 			f(s)
-			seen[s] = struct{}{}
+			seen.Set(s)
 		}
 
 		fi := ldr.FuncInfo(s)
@@ -309,9 +416,9 @@ func walkFuncs(ctxt *Link, funcs []loader.Sym, f func(loader.Sym)) {
 		fi.Preload()
 		for i, ni := 0, fi.NumInlTree(); i < int(ni); i++ {
 			call := fi.InlTree(i).Func
-			if _, ok := seen[call]; !ok {
+			if !seen.Has(call) {
 				f(call)
-				seen[call] = struct{}{}
+				seen.Set(call)
 			}
 		}
 	}
@@ -319,7 +426,7 @@ func walkFuncs(ctxt *Link, funcs []loader.Sym, f func(loader.Sym)) {
 
 // generateFuncnametab creates the function name table. Returns a map of
 // func symbol to the name offset in runtime.funcnamtab.
-func (state *pclntab) generateFuncnametab(ctxt *Link, funcs []loader.Sym) map[loader.Sym]uint32 {
+func (state *pclntab) computeFuncnametab(ctxt *Link, funcs []loader.Sym) (map[loader.Sym]uint32, int64, generatorFunc) {
 	nameOffsets := make(map[loader.Sym]uint32, state.nfunc)
 
 	// Write the null terminated strings.
@@ -337,8 +444,7 @@ func (state *pclntab) generateFuncnametab(ctxt *Link, funcs []loader.Sym) map[lo
 		size += int64(len(ctxt.loader.SymName(s)) + 1) // NULL terminate
 	})
 
-	state.funcnametab = state.addGeneratedSym(ctxt, "runtime.funcnametab", size, 1, writeFuncNameTab)
-	return nameOffsets
+	return nameOffsets, size, writeFuncNameTab
 }
 
 // walkFilenames walks funcs, calling a function for each filename used in each
@@ -387,7 +493,7 @@ func walkFilenames(ctxt *Link, funcs []loader.Sym, f func(*sym.CompilationUnit, 
 //  1. Get Func.CUIndex:       M := func.cuOffset
 //  2. Find filename offset:   fileOffset := runtime.cutab[M+K]
 //  3. Get the filename:       getcstring(runtime.filetab[fileOffset])
-func (state *pclntab) generateFilenameTabs(ctxt *Link, compUnits []*sym.CompilationUnit, funcs []loader.Sym) []uint32 {
+func (state *pclntab) computeFilenameTabs(ctxt *Link, compUnits []*sym.CompilationUnit, funcs []loader.Sym) ([]uint32, int64, generatorFunc, int64, uint32, generatorFunc) {
 	// On a per-CU basis, keep track of all the filenames we need.
 	//
 	// Note, that we store the filenames in a separate section in the object
@@ -453,8 +559,6 @@ func (state *pclntab) generateFilenameTabs(ctxt *Link, compUnits []*sym.Compilat
 			}
 		}
 	}
-	state.cutab = state.addGeneratedSym(ctxt, "runtime.cutab", int64(totalEntries*4), 4, writeCutab)
-
 	// Write filetab.
 	writeFiletab := func(ctxt *Link, s loader.Sym) {
 		sb := ctxt.loader.MakeSymbolUpdater(s)
@@ -464,15 +568,13 @@ func (state *pclntab) generateFilenameTabs(ctxt *Link, compUnits []*sym.Compilat
 			sb.AddStringAt(int64(loc), expandFile(filename))
 		}
 	}
-	state.nfiles = uint32(len(fileOffsets))
-	state.filetab = state.addGeneratedSym(ctxt, "runtime.filetab", fileSize, 1, writeFiletab)
 
-	return cuOffsets
+	return cuOffsets, int64(totalEntries * 4), writeCutab, fileSize, uint32(len(fileOffsets)), writeFiletab
 }
 
 // generatePctab creates the runtime.pctab variable, holding all the
 // deduplicated pcdata.
-func (state *pclntab) generatePctab(ctxt *Link, funcs []loader.Sym) {
+func (state *pclntab) computePctab(ctxt *Link, funcs []loader.Sym) (int64, generatorFunc) {
 	ldr := ctxt.loader
 
 	// Pctab offsets of 0 are considered invalid in the runtime. We respect
@@ -481,34 +583,35 @@ func (state *pclntab) generatePctab(ctxt *Link, funcs []loader.Sym) {
 	size := int64(1)
 
 	// Walk the functions, finding offset to store each pcdata.
-	seen := make(map[loader.Sym]struct{})
+	seen := loader.MakeBitmap(ldr.NSym())
+	pcList := make([]loader.Sym, 0, len(funcs)*3)
 	saveOffset := func(pcSym loader.Sym) {
-		if _, ok := seen[pcSym]; !ok {
+		if !seen.Has(pcSym) {
+			seen.Set(pcSym)
 			datSize := ldr.SymSize(pcSym)
 			if datSize != 0 {
 				ldr.SetSymValue(pcSym, size)
+				pcList = append(pcList, pcSym)
 			} else {
 				// Invalid PC data, record as zero.
 				ldr.SetSymValue(pcSym, 0)
 			}
 			size += datSize
-			seen[pcSym] = struct{}{}
 		}
 	}
 	var pcsp, pcline, pcfile, pcinline loader.Sym
 	var pcdata []loader.Sym
 	for _, s := range funcs {
-		fi := ldr.FuncInfo(s)
+		var fi loader.FuncInfo
+		fi, pcsp, pcfile, pcline, pcinline, pcdata = ldr.FuncInfoAndPcdataAuxs(s, pcdata)
 		if !fi.Valid() {
 			continue
 		}
 		fi.Preload()
-		pcsp, pcfile, pcline, pcinline, pcdata = ldr.PcdataAuxs(s, pcdata)
 
-		pcSyms := []loader.Sym{pcsp, pcfile, pcline}
-		for _, pcSym := range pcSyms {
-			saveOffset(pcSym)
-		}
+		saveOffset(pcsp)
+		saveOffset(pcfile)
+		saveOffset(pcline)
 		for _, pcSym := range pcdata {
 			saveOffset(pcSym)
 		}
@@ -517,44 +620,49 @@ func (state *pclntab) generatePctab(ctxt *Link, funcs []loader.Sym) {
 		}
 	}
 
-	// TODO: There is no reason we need a generator for this variable, and it
-	// could be moved to a carrier symbol. However, carrier symbols containing
-	// carrier symbols don't work yet (as of Aug 2020). Once this is fixed,
-	// runtime.pctab could just be a carrier sym.
 	writePctab := func(ctxt *Link, s loader.Sym) {
 		ldr := ctxt.loader
 		sb := ldr.MakeSymbolUpdater(s)
-		for sym := range seen {
-			sb.SetBytesAt(ldr.SymValue(sym), ldr.Data(sym))
+		dst := sb.Data()
+		for _, sym := range pcList {
+			copy(dst[ldr.SymValue(sym):], ldr.Data(sym))
 		}
 	}
 
-	state.pctab = state.addGeneratedSym(ctxt, "runtime.pctab", size, 1, writePctab)
+	return size, writePctab
 }
 
 // generateFuncdata writes out the funcdata information.
-func (state *pclntab) generateFuncdata(ctxt *Link, funcs []loader.Sym, inlsyms map[loader.Sym]loader.Sym) {
+func (state *pclntab) generateFuncdata(ctxt *Link, funcs []loader.Sym, inlsyms []loader.Sym) {
 	ldr := ctxt.loader
 
 	// Walk the functions and collect the funcdata.
-	seen := make(map[loader.Sym]struct{}, len(funcs))
+	seen := loader.MakeBitmap(ldr.NSym())
 	fdSyms := make([]loader.Sym, 0, len(funcs))
 	fd := []loader.Sym{}
-	for _, s := range funcs {
-		fi := ldr.FuncInfo(s)
+	for i, s := range funcs {
+		var fi loader.FuncInfo
+		fi, fd = ldr.FuncInfoAndFuncdata(s, fd)
 		if !fi.Valid() {
 			continue
 		}
 		fi.Preload()
-		fd = funcData(ldr, s, fi, inlsyms[s], fd)
+		if fi.NumInlTree() > 0 {
+			if len(fd) < abi.FUNCDATA_InlTree+1 {
+				for len(fd) < abi.FUNCDATA_InlTree+1 {
+					fd = append(fd, 0)
+				}
+			}
+			fd[abi.FUNCDATA_InlTree] = inlsyms[i]
+		}
 		for j, fdSym := range fd {
 			if ignoreFuncData(ldr, s, j, fdSym) {
 				continue
 			}
 
-			if _, ok := seen[fdSym]; !ok {
+			if !seen.Has(fdSym) {
+				seen.Set(fdSym)
 				fdSyms = append(fdSyms, fdSym)
-				seen[fdSym] = struct{}{}
 			}
 		}
 	}
@@ -564,16 +672,47 @@ func (state *pclntab) generateFuncdata(ctxt *Link, funcs []loader.Sym, inlsyms m
 	// to minimize alignment gaps. Use a stable sort
 	// for reproducible results.
 	var maxAlign int32
-	slices.SortStableFunc(fdSyms, func(a, b loader.Sym) int {
-		aAlign := symalign(ldr, a)
-		bAlign := symalign(ldr, b)
-
-		// Remember maximum alignment.
-		maxAlign = max(maxAlign, aAlign, bAlign)
-
-		// Negate to sort by decreasing alignment.
-		return -cmp.Compare(aAlign, bAlign)
-	})
+	aligns := make([]int32, len(fdSyms))
+	var buckets [8][]loader.Sym
+	fastBucket := true
+	for idx, fs := range fdSyms {
+		a := symalign(ldr, fs)
+		aligns[idx] = a
+		if a > maxAlign {
+			maxAlign = a
+		}
+		switch a {
+		case 1:
+			buckets[0] = append(buckets[0], fs)
+		case 2:
+			buckets[1] = append(buckets[1], fs)
+		case 4:
+			buckets[2] = append(buckets[2], fs)
+		case 8:
+			buckets[3] = append(buckets[3], fs)
+		case 16:
+			buckets[4] = append(buckets[4], fs)
+		case 32:
+			buckets[5] = append(buckets[5], fs)
+		case 64:
+			buckets[6] = append(buckets[6], fs)
+		case 128:
+			buckets[7] = append(buckets[7], fs)
+		default:
+			fastBucket = false
+		}
+	}
+	if fastBucket {
+		fdSyms = fdSyms[:0]
+		for b := len(buckets) - 1; b >= 0; b-- {
+			fdSyms = append(fdSyms, buckets[b]...)
+		}
+	} else {
+		slices.SortStableFunc(fdSyms, func(a, b loader.Sym) int {
+			return -cmp.Compare(symalign(ldr, a), symalign(ldr, b))
+		})
+	}
+	_ = aligns
 
 	// We will output the symbols in the order of fdSyms.
 	// Set the value of each symbol to its offset in the funcdata.
@@ -704,7 +843,7 @@ func numPCData(ldr *loader.Loader, s loader.Sym, fi loader.FuncInfo) uint32 {
 //
 //   - pc->func look up table.
 //   - array of func objects, interleaved with pcdata and funcdata
-func (state *pclntab) generateFunctab(ctxt *Link, funcs []loader.Sym, inlSyms map[loader.Sym]loader.Sym, cuOffsets []uint32, nameOffsets map[loader.Sym]uint32) {
+func (state *pclntab) generateFunctab(ctxt *Link, funcs []loader.Sym, inlSyms []loader.Sym, cuOffsets []uint32, nameOffsets map[loader.Sym]uint32) {
 	// Calculate the size of the table.
 	size, startLocations := state.calculateFunctabSize(ctxt, funcs)
 	writePcln := func(ctxt *Link, s loader.Sym) {
@@ -751,20 +890,23 @@ func (state pclntab) calculateFunctabSize(ctxt *Link, funcs []loader.Sym) (int64
 
 	// Now find the space for the func objects. We do this in a running manner,
 	// so that we can find individual starting locations.
+	ptrSize := int64(ctxt.Arch.PtrSize)
 	for i, s := range funcs {
-		size = Rnd(size, int64(ctxt.Arch.PtrSize))
+		size = Rnd(size, ptrSize)
 		startLocations[i] = uint32(size)
-		fi := ldr.FuncInfo(s)
+		fi, nPcdata, numFuncData := ldr.FuncAuxCounts(s)
 		size += funcSize
 		if fi.Valid() {
 			fi.Preload()
-			numFuncData := ldr.NumFuncdata(s)
 			if fi.NumInlTree() > 0 {
 				if numFuncData < abi.FUNCDATA_InlTree+1 {
 					numFuncData = abi.FUNCDATA_InlTree + 1
 				}
+				if nPcdata < abi.PCDATA_InlTreeIndex+1 {
+					nPcdata = abi.PCDATA_InlTreeIndex + 1
+				}
 			}
-			size += int64(numPCData(ldr, s, fi) * 4)
+			size += int64(nPcdata * 4)
 			size += int64(numFuncData * 4)
 		}
 	}
@@ -818,114 +960,161 @@ func writePCToFunc(ctxt *Link, sb *loader.SymbolBuilder, funcs []loader.Sym, sta
 }
 
 // writeFuncs writes the func structures and pcdata to runtime.functab.
-func writeFuncs(ctxt *Link, sb *loader.SymbolBuilder, funcs []loader.Sym, inlSyms map[loader.Sym]loader.Sym, startLocations, cuOffsets []uint32, nameOffsets map[loader.Sym]uint32) {
+func writeFuncs(ctxt *Link, sb *loader.SymbolBuilder, funcs []loader.Sym, inlSyms []loader.Sym, startLocations, cuOffsets []uint32, nameOffsets map[loader.Sym]uint32) {
 	ldr := ctxt.loader
 	deferReturnSym := ldr.Lookup("runtime.deferreturn", abiInternalVer)
 	textStart := ldr.SymValue(ldr.Lookup("runtime.text", 0))
-	funcdata := []loader.Sym{}
-	var pcsp, pcfile, pcline, pcinline loader.Sym
-	var pcdata []loader.Sym
-
-	// Write the individual func objects (runtime._func struct).
-	for i, s := range funcs {
-		startLine := int32(0)
-		fi := ldr.FuncInfo(s)
-		if fi.Valid() {
-			fi.Preload()
-			pcsp, pcfile, pcline, pcinline, pcdata = ldr.PcdataAuxs(s, pcdata)
-			startLine = fi.StartLine()
-		}
-
-		off := int64(startLocations[i])
-		// entryOff uint32 (offset of func entry PC from textStart)
-		entryOff := textOff(ctxt, s, textStart)
-		off = sb.SetUint32(ctxt.Arch, off, entryOff)
-
-		// nameOff int32
-		nameOff, ok := nameOffsets[s]
-		if !ok {
-			panic("couldn't find function name offset")
-		}
-		off = sb.SetUint32(ctxt.Arch, off, nameOff)
-
-		// args int32
-		// TODO: Move into funcinfo.
-		args := uint32(0)
-		if fi.Valid() {
-			args = uint32(fi.Args())
-		}
-		off = sb.SetUint32(ctxt.Arch, off, args)
-
-		// deferreturn
-		deferreturn := computeDeferReturn(ctxt, deferReturnSym, s)
-		off = sb.SetUint32(ctxt.Arch, off, deferreturn)
-
-		// pcdata
-		if fi.Valid() {
-			off = sb.SetUint32(ctxt.Arch, off, uint32(ldr.SymValue(pcsp)))
-			off = sb.SetUint32(ctxt.Arch, off, uint32(ldr.SymValue(pcfile)))
-			off = sb.SetUint32(ctxt.Arch, off, uint32(ldr.SymValue(pcline)))
+	data := sb.Data()
+	isLE := ctxt.Arch.ByteOrder == binary.LittleEndian
+	putU32 := func(b []byte, v uint32) {
+		if isLE {
+			binary.LittleEndian.PutUint32(b, v)
 		} else {
-			off += 12
-		}
-		off = sb.SetUint32(ctxt.Arch, off, numPCData(ldr, s, fi))
-
-		// Store the offset to compilation unit's file table.
-		cuIdx := ^uint32(0)
-		if cu := ldr.SymUnit(s); cu != nil {
-			cuIdx = cuOffsets[cu.PclnIndex]
-		}
-		off = sb.SetUint32(ctxt.Arch, off, cuIdx)
-
-		// startLine int32
-		off = sb.SetUint32(ctxt.Arch, off, uint32(startLine))
-
-		// funcID uint8
-		var funcID abi.FuncID
-		if fi.Valid() {
-			funcID = fi.FuncID()
-		}
-		off = sb.SetUint8(ctxt.Arch, off, uint8(funcID))
-
-		// flag uint8
-		var flag abi.FuncFlag
-		if fi.Valid() {
-			flag = fi.FuncFlag()
-		}
-		off = sb.SetUint8(ctxt.Arch, off, uint8(flag))
-
-		off += 1 // pad
-
-		// nfuncdata must be the final entry.
-		funcdata = funcData(ldr, s, fi, 0, funcdata)
-		off = sb.SetUint8(ctxt.Arch, off, uint8(len(funcdata)))
-
-		// Output the pcdata.
-		if fi.Valid() {
-			for j, pcSym := range pcdata {
-				sb.SetUint32(ctxt.Arch, off+int64(j*4), uint32(ldr.SymValue(pcSym)))
-			}
-			if fi.NumInlTree() > 0 {
-				sb.SetUint32(ctxt.Arch, off+abi.PCDATA_InlTreeIndex*4, uint32(ldr.SymValue(pcinline)))
-			}
-		}
-
-		// Write funcdata refs as offsets from go:func.* and go:funcrel.*.
-		funcdata = funcData(ldr, s, fi, inlSyms[s], funcdata)
-		// Missing funcdata will be ^0. See runtime/symtab.go:funcdata.
-		off = int64(startLocations[i] + funcSize + numPCData(ldr, s, fi)*4)
-		for j := range funcdata {
-			dataoff := off + int64(4*j)
-			fdsym := funcdata[j]
-
-			if ignoreFuncData(ldr, s, j, fdsym) {
-				sb.SetUint32(ctxt.Arch, dataoff, ^uint32(0)) // ^0 is a sentinel for "no value"
-				continue
-			}
-
-			sb.SetUint32(ctxt.Arch, dataoff, uint32(ldr.SymValue(fdsym)))
+			binary.BigEndian.PutUint32(b, v)
 		}
 	}
+
+	writeRange := func(lo, hi int) {
+		var funcdata []loader.Sym
+		var pcdata []loader.Sym
+		for i := lo; i < hi; i++ {
+			s := funcs[i]
+			fi, pcsp, pcfile, pcline, pcinline, pcd, fd := ldr.FuncAllAuxs(s, pcdata, funcdata)
+			pcdata = pcd
+			funcdata = fd
+
+			startLine := int32(0)
+			var numPC uint32
+			var hasInl bool
+			if fi.Valid() {
+				fi.Preload()
+				startLine = fi.StartLine()
+				numPC = uint32(len(pcdata))
+				if fi.NumInlTree() > 0 {
+					hasInl = true
+					if numPC < abi.PCDATA_InlTreeIndex+1 {
+						numPC = abi.PCDATA_InlTreeIndex + 1
+					}
+					for len(funcdata) < abi.FUNCDATA_InlTree+1 {
+						funcdata = append(funcdata, 0)
+					}
+					funcdata[abi.FUNCDATA_InlTree] = inlSyms[i]
+				}
+			} else {
+				funcdata = funcdata[:0]
+			}
+
+			off := int64(startLocations[i])
+			putU32(data[off:], textOff(ctxt, s, textStart))
+			off += 4
+
+			nameOff, ok := nameOffsets[s]
+			if !ok {
+				panic("couldn't find function name offset")
+			}
+			putU32(data[off:], nameOff)
+			off += 4
+
+			var args uint32
+			if fi.Valid() {
+				args = uint32(fi.Args())
+			}
+			putU32(data[off:], args)
+			off += 4
+
+			putU32(data[off:], computeDeferReturn(ctxt, deferReturnSym, s))
+			off += 4
+
+			if fi.Valid() {
+				putU32(data[off:], uint32(ldr.SymValue(pcsp)))
+				putU32(data[off+4:], uint32(ldr.SymValue(pcfile)))
+				putU32(data[off+8:], uint32(ldr.SymValue(pcline)))
+			}
+			off += 12
+			putU32(data[off:], numPC)
+			off += 4
+
+			cuIdx := ^uint32(0)
+			if cu := ldr.SymUnit(s); cu != nil {
+				cuIdx = cuOffsets[cu.PclnIndex]
+			}
+			putU32(data[off:], cuIdx)
+			off += 4
+
+			putU32(data[off:], uint32(startLine))
+			off += 4
+
+			var funcID abi.FuncID
+			var flag abi.FuncFlag
+			if fi.Valid() {
+				funcID = fi.FuncID()
+				flag = fi.FuncFlag()
+			}
+			data[off] = uint8(funcID)
+			data[off+1] = uint8(flag)
+			// off+2 is pad
+			data[off+3] = uint8(len(funcdata))
+			off += 4
+
+			if fi.Valid() {
+				for j, pcSym := range pcdata {
+					putU32(data[off+int64(j*4):], uint32(ldr.SymValue(pcSym)))
+				}
+				if hasInl {
+					putU32(data[off+abi.PCDATA_InlTreeIndex*4:], uint32(ldr.SymValue(pcinline)))
+				}
+			}
+
+			off = int64(startLocations[i] + funcSize + numPC*4)
+			fromAsmChecked := false
+			fromAsm := false
+			for j, fdsym := range funcdata {
+				dataoff := off + int64(4*j)
+				if fdsym == 0 {
+					putU32(data[dataoff:], ^uint32(0))
+					continue
+				}
+				if j == abi.FUNCDATA_ArgsPointerMaps || j == abi.FUNCDATA_ArgInfo {
+					if !fromAsmChecked {
+						fromAsm = ldr.IsFromAssembly(s)
+						fromAsmChecked = true
+					}
+					if fromAsm && ldr.Data(fdsym) == nil {
+						putU32(data[dataoff:], ^uint32(0))
+						continue
+					}
+				}
+				putU32(data[dataoff:], uint32(ldr.SymValue(fdsym)))
+			}
+		}
+	}
+
+	nworkers := runtime.GOMAXPROCS(0)
+	if nworkers > 8 {
+		nworkers = 8
+	}
+	if len(funcs) < 512 || nworkers <= 1 {
+		writeRange(0, len(funcs))
+		return
+	}
+	var wg sync.WaitGroup
+	chunk := (len(funcs) + nworkers - 1) / nworkers
+	for w := 0; w < nworkers; w++ {
+		lo := w * chunk
+		if lo >= len(funcs) {
+			break
+		}
+		hi := lo + chunk
+		if hi > len(funcs) {
+			hi = len(funcs)
+		}
+		wg.Add(1)
+		go func(lo, hi int) {
+			defer wg.Done()
+			writeRange(lo, hi)
+		}(lo, hi)
+	}
+	wg.Wait()
 }
 
 // pclntab initializes the pclntab symbol with
@@ -983,11 +1172,62 @@ func (ctxt *Link) pclntab(container loader.Bitmap) *pclntab {
 	ldr.SetSymAlign(state.carrier, int32(ctxt.Arch.PtrSize))
 
 	state.generatePCHeader(ctxt)
-	nameOffsets := state.generateFuncnametab(ctxt, funcs)
-	cuOffsets := state.generateFilenameTabs(ctxt, compUnits, funcs)
-	state.generatePctab(ctxt, funcs)
+
+	// Compute funcnametab, filenameTabs, pctab, and functab layout in parallel;
+	// none of these computations mutate shared Loader state (pctab only sets
+	// SymValue on pcdata aux syms, which the other three do not read).
+	var (
+		nameOffsets    map[loader.Sym]uint32
+		funcnameSize   int64
+		writeFuncNames generatorFunc
+
+		cuOffsets    []uint32
+		cutabSize    int64
+		writeCutab   generatorFunc
+		filetabSize  int64
+		nfiles       uint32
+		writeFiletab generatorFunc
+
+		pctabSize  int64
+		writePctab generatorFunc
+
+		functabSize    int64
+		startLocations []uint32
+	)
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		nameOffsets, funcnameSize, writeFuncNames = state.computeFuncnametab(ctxt, funcs)
+	}()
+	go func() {
+		defer wg.Done()
+		cuOffsets, cutabSize, writeCutab, filetabSize, nfiles, writeFiletab = state.computeFilenameTabs(ctxt, compUnits, funcs)
+	}()
+	go func() {
+		defer wg.Done()
+		pctabSize, writePctab = state.computePctab(ctxt, funcs)
+	}()
+	go func() {
+		defer wg.Done()
+		functabSize, startLocations = state.calculateFunctabSize(ctxt, funcs)
+	}()
+	wg.Wait()
+
+	state.funcnametab = state.addGeneratedSym(ctxt, "runtime.funcnametab", funcnameSize, 1, writeFuncNames)
+	state.cutab = state.addGeneratedSym(ctxt, "runtime.cutab", cutabSize, 4, writeCutab)
+	state.nfiles = nfiles
+	state.filetab = state.addGeneratedSym(ctxt, "runtime.filetab", filetabSize, 1, writeFiletab)
+	state.pctab = state.addGeneratedSym(ctxt, "runtime.pctab", pctabSize, 1, writePctab)
+
 	inlSyms := makeInlSyms(ctxt, funcs, nameOffsets)
-	state.generateFunctab(ctxt, funcs, inlSyms, cuOffsets, nameOffsets)
+	writePcln := func(ctxt *Link, s loader.Sym) {
+		ldr := ctxt.loader
+		sb := ldr.MakeSymbolUpdater(s)
+		writePCToFunc(ctxt, sb, funcs, startLocations)
+		writeFuncs(ctxt, sb, funcs, inlSyms, startLocations, cuOffsets, nameOffsets)
+	}
+	state.pclntab = state.addGeneratedSym(ctxt, "runtime.functab", functabSize, 4, writePcln)
 	state.generateFuncdata(ctxt, funcs, inlSyms)
 
 	return state
