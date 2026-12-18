@@ -2176,8 +2176,12 @@ func span6(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 				}
 			}
 
-			s.Grow(p.Pc + int64(m))
-			copy(s.P[p.Pc:], ab.Bytes())
+			if int64(len(s.P)) == p.Pc {
+				s.P = append(s.P, ab.Bytes()...)
+			} else {
+				s.Grow(p.Pc + int64(m))
+				copy(s.P[p.Pc:], ab.Bytes())
+			}
 			// If there was padding, remember it.
 			if pPrev != nil && !ctxt.IsAsm && c > c0 {
 				nops = append(nops, nopPad{p: pPrev, n: c - c0})

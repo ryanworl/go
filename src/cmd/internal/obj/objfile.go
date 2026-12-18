@@ -12,6 +12,7 @@ import (
 	"cmd/internal/goobj"
 	"cmd/internal/hash"
 	"cmd/internal/objabi"
+	stdhash "hash"
 	"cmd/internal/sys"
 	"cmp"
 	"encoding/base64"
@@ -237,7 +238,12 @@ type writer struct {
 	tmpHash     goobj.HashType
 	tmpRefFlags goobj.RefFlags
 	tmpRefName  goobj.RefName
+	tmpHashBuf  [14]byte
+	tmpSum      [hash.Size32]byte
+	hashPool    []stdhash.Hash
 }
+
+var contentHashTags = [4][1]byte{{0}, {1}, {2}, {3}}
 
 // prepare package index list
 func (w *writer) init() {
@@ -489,8 +495,16 @@ func contentHash64(s *LSym) goobj.Hash64Type {
 // For now, we assume there is no circular dependencies among
 // hashed symbols.
 func (w *writer) contentHash(s *LSym) goobj.HashType {
-	h := hash.New32()
-	var tmp [14]byte
+	var h stdhash.Hash
+	if n := len(w.hashPool); n > 0 {
+		h = w.hashPool[n-1]
+		w.hashPool = w.hashPool[:n-1]
+		h.Reset()
+		_, _ = h.Write(contentHashTags[1][:]) // match hash.New32 prefix byte 1
+	} else {
+		h = hash.New32()
+	}
+	tmp := &w.tmpHashBuf
 
 	// Include the size of the symbol in the hash.
 	// This preserves the length of symbols, preventing the following two symbols
@@ -536,18 +550,18 @@ func (w *writer) contentHash(s *LSym) goobj.HashType {
 		}
 		switch rs.PkgIdx {
 		case goobj.PkgIdxHashed64:
-			h.Write([]byte{0})
+			h.Write(contentHashTags[0][:])
 			t := contentHash64(rs)
 			h.Write(t[:])
 		case goobj.PkgIdxHashed:
-			h.Write([]byte{1})
+			h.Write(contentHashTags[1][:])
 			t := w.contentHash(rs)
 			h.Write(t[:])
 		case goobj.PkgIdxNone:
-			h.Write([]byte{2})
+			h.Write(contentHashTags[2][:])
 			io.WriteString(h, rs.Name) // name is already expanded at this point
 		case goobj.PkgIdxBuiltin:
-			h.Write([]byte{3})
+			h.Write(contentHashTags[3][:])
 			binary.LittleEndian.PutUint32(tmp[:4], uint32(rs.SymIdx))
 			h.Write(tmp[:4])
 		case goobj.PkgIdxSelf:
@@ -560,8 +574,10 @@ func (w *writer) contentHash(s *LSym) goobj.HashType {
 			h.Write(tmp[:4])
 		}
 	}
+	h.Sum(w.tmpSum[:0])
 	var b goobj.HashType
-	copy(b[:], h.Sum(nil))
+	copy(b[:], w.tmpSum[:])
+	w.hashPool = append(w.hashPool, h)
 	return b
 }
 

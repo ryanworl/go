@@ -24,7 +24,8 @@ import (
 // considered, and arg can be used to further parameterize valfunc.
 func funcpctab(ctxt *Link, func_ *LSym, desc string, valfunc func(*Link, *LSym, int32, *Prog, int32, any) int32, arg any) *LSym {
 	dbg := desc == ctxt.Debugpcln
-	dst := []byte{}
+	var dstBuf [128]byte
+	dst := dstBuf[:0]
 	sym := &LSym{
 		Type:      objabi.SRODATA,
 		Attribute: AttrContentAddressable | AttrPcdata,
@@ -49,7 +50,7 @@ func funcpctab(ctxt *Link, func_ *LSym, desc string, valfunc func(*Link, *LSym, 
 		ctxt.Logf("%6x %6d %v\n", uint64(pc), val, fn.Text)
 	}
 
-	buf := make([]byte, binary.MaxVarintLen32)
+	var buf [binary.MaxVarintLen32]byte
 	started := false
 	for p := fn.Text; p != nil; p = p.Link {
 		// Update val. If it's not changing, keep going.
@@ -94,15 +95,27 @@ func funcpctab(ctxt *Link, func_ *LSym, desc string, valfunc func(*Link, *LSym, 
 		}
 
 		if started {
-			pcdelta := (p.Pc - pc) / int64(ctxt.Arch.MinLC)
-			n := binary.PutUvarint(buf, uint64(pcdelta))
-			dst = append(dst, buf[:n]...)
+			pcdelta := uint64((p.Pc - pc) / int64(ctxt.Arch.MinLC))
+			if pcdelta < 0x80 {
+				dst = append(dst, byte(pcdelta))
+			} else {
+				n := binary.PutUvarint(buf[:], pcdelta)
+				dst = append(dst, buf[:n]...)
+			}
 			pc = p.Pc
 		}
 
 		delta := val - oldval
-		n := binary.PutVarint(buf, int64(delta))
-		dst = append(dst, buf[:n]...)
+		ux := uint64(delta) << 1
+		if delta < 0 {
+			ux = ^ux
+		}
+		if ux < 0x80 {
+			dst = append(dst, byte(ux))
+		} else {
+			n := binary.PutUvarint(buf[:], ux)
+			dst = append(dst, buf[:n]...)
+		}
 		oldval = val
 		started = true
 		val = valfunc(ctxt, func_, val, p, 1, arg)
@@ -116,22 +129,29 @@ func funcpctab(ctxt *Link, func_ *LSym, desc string, valfunc func(*Link, *LSym, 
 		if v < 0 {
 			ctxt.Diag("negative pc offset: %v", v)
 		}
-		n := binary.PutUvarint(buf, uint64(v))
-		dst = append(dst, buf[:n]...)
+		if uint64(v) < 0x80 {
+			dst = append(dst, byte(v))
+		} else {
+			n := binary.PutUvarint(buf[:], uint64(v))
+			dst = append(dst, buf[:n]...)
+		}
 		// add terminating varint-encoded 0, which is just 0
 		dst = append(dst, 0)
 	}
 
+	sym.Size = int64(len(dst))
+	if len(dst) > 0 {
+		p := make([]byte, len(dst))
+		copy(p, dst)
+		sym.P = p
+	}
 	if dbg {
-		ctxt.Logf("wrote %d bytes to %p\n", len(dst), dst)
-		for _, p := range dst {
-			ctxt.Logf(" %02x", p)
+		ctxt.Logf("wrote %d bytes to %p\n", len(sym.P), sym.P)
+		for _, b := range sym.P {
+			ctxt.Logf(" %02x", b)
 		}
 		ctxt.Logf("\n")
 	}
-
-	sym.Size = int64(len(dst))
-	sym.P = dst
 	return sym
 }
 

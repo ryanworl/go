@@ -47,6 +47,12 @@ func (s *LSym) Grow(lsiz int64) {
 	if len(s.P) >= siz {
 		return
 	}
+	if cap(s.P) >= siz {
+		old := len(s.P)
+		s.P = s.P[:siz]
+		clear(s.P[old:])
+		return
+	}
 	s.P = append(s.P, make([]byte, siz-len(s.P))...)
 }
 
