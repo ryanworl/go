@@ -7,13 +7,48 @@
 package ld
 
 import (
+	"runtime"
 	"syscall"
 )
 
 // Mmap maps the output file with the given size. It unmaps the old mapping
 // if it is already mapped. It also flushes any in-heap data to the new
 // mapping.
+// AllocAnon backs OutBuf with an anonymous mapping on Linux so parallel Asmb
+// writes avoid kernel filesystem page-cache spinlock contention, and writes
+// out.buf + out.heap sequentially on Close. On other OSes it delegates to Mmap.
+func (out *OutBuf) AllocAnon(filesize uint64) error {
+	if runtime.GOOS != "linux" || filesize == 0 {
+		return out.Mmap(filesize)
+	}
+	if int(filesize) < 0 || uint64(int(filesize)) != filesize {
+		return out.Mmap(filesize)
+	}
+	old := out.buf
+	oldlen := len(old)
+	buf, err := syscall.Mmap(-1, 0, int(filesize), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+	if err != nil {
+		return out.Mmap(filesize)
+	}
+	if uint64(oldlen+len(out.heap)) > filesize {
+		syscall.Munmap(buf)
+		panic("mmap size too small")
+	}
+	if oldlen != 0 {
+		copy(buf, old)
+		syscall.Munmap(old)
+	}
+	copy(buf[oldlen:], out.heap)
+	out.heap = out.heap[:0]
+	out.buf = buf
+	out.isAnon = true
+	return nil
+}
+
 func (out *OutBuf) Mmap(filesize uint64) (err error) {
+	if out.isAnon {
+		return out.AllocAnon(filesize)
+	}
 	oldlen := len(out.buf)
 	if oldlen != 0 {
 		out.munmap()

@@ -74,6 +74,49 @@ func asmb(ctxt *Link) {
 	wg.Wait()
 }
 
+// asmbNonDwarf writes all non-DWARF segments so they can overlap with
+// parallel DWARF compression.
+func asmbNonDwarf(ctxt *Link) {
+	if ctxt.IsELF {
+		Asmbelfsetup()
+	}
+
+	var wg sync.WaitGroup
+	f := func(ctxt *Link, out *OutBuf, start, length int64) {
+		pad := thearch.CodePad
+		if pad == nil {
+			pad = zeros[:]
+		}
+		CodeblkPad(ctxt, out, start, length, pad)
+	}
+
+	for _, sect := range Segtext.Sections {
+		offset := sect.Vaddr - Segtext.Vaddr + Segtext.Fileoff
+		if sect.Name == ".text" {
+			writeParallel(&wg, f, ctxt, ctxt.Out, offset, sect.Vaddr, sect.Length)
+		} else {
+			writeParallel(&wg, datblk, ctxt, ctxt.Out, offset, sect.Vaddr, sect.Length)
+		}
+	}
+
+	if Segrodata.Filelen > 0 {
+		writeParallel(&wg, datblk, ctxt, ctxt.Out, Segrodata.Fileoff, Segrodata.Vaddr, Segrodata.Filelen)
+	}
+	if Segrelrodata.Filelen > 0 {
+		writeParallel(&wg, datblk, ctxt, ctxt.Out, Segrelrodata.Fileoff, Segrelrodata.Vaddr, Segrelrodata.Filelen)
+	}
+	writeParallel(&wg, datblk, ctxt, ctxt.Out, Segdata.Fileoff, Segdata.Vaddr, Segdata.Filelen)
+
+	if Segpdata.Filelen > 0 {
+		writeParallel(&wg, pdatablk, ctxt, ctxt.Out, Segpdata.Fileoff, Segpdata.Vaddr, Segpdata.Filelen)
+	}
+	if Segxdata.Filelen > 0 {
+		writeParallel(&wg, xdatablk, ctxt, ctxt.Out, Segxdata.Fileoff, Segxdata.Vaddr, Segxdata.Filelen)
+	}
+
+	wg.Wait()
+}
+
 // Assembling the binary is broken into two steps:
 //   - writing out the code/data/dwarf Segments
 //   - writing out the architecture specific pieces.

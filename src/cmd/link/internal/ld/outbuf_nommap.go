@@ -20,3 +20,5 @@ func (out *OutBuf) Mmap(filesize uint64) error {
 }
 
 func (out *OutBuf) munmap() { panic("unreachable") }
+
+func (out *OutBuf) AllocAnon(filesize uint64) error { return out.Mmap(filesize) }

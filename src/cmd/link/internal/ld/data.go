@@ -3622,6 +3622,25 @@ func (ctxt *Link) layout(order []*sym.Segment) uint64 {
 	return prev.Fileoff + prev.Filelen
 }
 
+func (ctxt *Link) layoutOne(prev, seg *sym.Segment) uint64 {
+	switch ctxt.HeadType {
+	default:
+		seg.Fileoff = uint64(Rnd(int64(prev.Fileoff+prev.Filelen), *FlagRound))
+		if seg.Vaddr%uint64(*FlagRound) != seg.Fileoff%uint64(*FlagRound) {
+			Exitf("bad segment rounding (Vaddr=%#x Fileoff=%#x FlagRound=%#x)", seg.Vaddr, seg.Fileoff, *FlagRound)
+		}
+	case objabi.Hwindows:
+		seg.Fileoff = prev.Fileoff + uint64(Rnd(int64(prev.Filelen), PEFILEALIGN))
+	case objabi.Hplan9:
+		seg.Fileoff = prev.Fileoff + prev.Filelen
+	}
+	if seg != &Segdata {
+		seg.Filelen = seg.Length
+	}
+	return seg.Fileoff + seg.Filelen
+}
+
+// add a trampoline with symbol s (to be laid down after the current function)
 func (ctxt *Link) AddTramp(s *loader.SymbolBuilder, typ sym.SymKind) {
 	s.SetType(typ)
 	s.SetReachable(true)

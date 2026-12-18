@@ -77,3 +77,5 @@ func (out *OutBuf) munmap() {
 		Exitf("UnmapViewOfFile failed: %v", err)
 	}
 }
+
+func (out *OutBuf) AllocAnon(filesize uint64) error { return out.Mmap(filesize) }

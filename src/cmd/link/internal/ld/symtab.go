@@ -576,6 +576,19 @@ func asmElfSym(ctxt *Link) {
 			}
 			elfstroff = nm
 		}
+		// Pre-grow ctxt.Out.heap for the entire .symtab + .strtab write.
+		if ctxt.Out.isAnon {
+			symEntSz := ELF64SYMSIZE
+			if !elf64 {
+				symEntSz = ELF32SYMSIZE
+			}
+			needHeap := len(ctxt.Out.heap) + totalSyms*symEntSz + totalStrBytes + 65536
+			if cap(ctxt.Out.heap) < needHeap {
+				nh := make([]byte, len(ctxt.Out.heap), needHeap)
+				copy(nh, ctxt.Out.heap)
+				ctxt.Out.heap = nh
+			}
+		}
 	}
 
 	// Emit STB_LOCAL in exact original order.

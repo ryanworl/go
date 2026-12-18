@@ -11,6 +11,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"slices"
 )
 
 // If fallocate is not supported on this platform, return this error. The error
@@ -69,7 +70,80 @@ type OutBuf struct {
 	name   string
 	f      *os.File
 	encbuf [8]byte // temp buffer used by WriteN methods
-	isView bool    // true if created from View()
+	isView   bool    // true if created from View()
+	isAnon   bool    // true if buf is anonymous mmap flushed via Write on Close
+	heapBase int64   // file offset corresponding to heap[0] when > 0 (default len(buf))
+
+	bgStart uint64
+	bgEnd   uint64
+	bgCh    chan bgWriteReq
+	bgDone  chan struct{}
+	bgErr   error
+}
+
+type bgWriteReq struct {
+	data []byte
+	off  int64
+}
+
+func writeAllAt(f *os.File, b []byte, off int64) error {
+	for len(b) > 0 {
+		n, err := f.WriteAt(b, off)
+		if err != nil {
+			return err
+		}
+		b = b[n:]
+		off += int64(n)
+	}
+	return nil
+}
+
+// StartBgWrite begins asynchronously writing out.buf[start:end] to out.f in a
+// single background goroutine while remaining linker phases run.
+func (out *OutBuf) StartBgWrite(start, end uint64) {
+	if !out.isAnon || out.f == nil || end <= start || end > uint64(len(out.buf)) {
+		return
+	}
+	out.bgStart = start
+	out.bgEnd = end
+	out.bgCh = make(chan bgWriteReq, 32)
+	out.bgDone = make(chan struct{})
+	f := out.f
+	slice := out.buf[start:end]
+	ch := out.bgCh
+	done := out.bgDone
+	go func() {
+		defer close(done)
+		if err := writeAllAt(f, slice, int64(start)); err != nil {
+			out.bgErr = err
+			for range ch {
+			}
+			return
+		}
+		for req := range ch {
+			if out.bgErr == nil && len(req.data) > 0 {
+				out.bgErr = writeAllAt(f, req.data, req.off)
+			}
+		}
+	}()
+}
+
+// QueueBgWrite enqueues an immutable slice to be written at file offset off by
+// the background writer started with StartBgWrite.
+func (out *OutBuf) QueueBgWrite(data []byte, off int64) {
+	if out.bgCh == nil || len(data) == 0 {
+		return
+	}
+	out.bgCh <- bgWriteReq{data: data, off: off}
+}
+
+// SetHeapBase sets the file offset corresponding to out.heap[0] when an
+// intervening range (such as compressed DWARF) is written directly via QueueBgWrite.
+func (out *OutBuf) SetHeapBase(base int64) {
+	if len(out.heap) != 0 {
+		panic("SetHeapBase called with non-empty heap")
+	}
+	out.heapBase = base
 }
 
 func (out *OutBuf) Open(name string) error {
@@ -110,9 +184,62 @@ func (out *OutBuf) Close() error {
 		return viewCloseError
 	}
 	if out.isMmapped() {
-		out.copyHeap()
-		out.purgeSignatureCache()
-		out.munmap()
+		if out.isAnon {
+			if out.bgDone != nil {
+				close(out.bgCh)
+				<-out.bgDone
+				out.bgCh = nil
+				out.bgDone = nil
+				if out.bgErr != nil {
+					err := out.bgErr
+					out.munmap()
+					return err
+				}
+				if out.f != nil {
+					if out.bgStart > 0 {
+						if err := writeAllAt(out.f, out.buf[:out.bgStart], 0); err != nil {
+							out.munmap()
+							return err
+						}
+					}
+					if out.bgEnd < uint64(len(out.buf)) {
+						if err := writeAllAt(out.f, out.buf[out.bgEnd:], int64(out.bgEnd)); err != nil {
+							out.munmap()
+							return err
+						}
+					}
+					if len(out.heap) != 0 {
+						base := out.heapBase
+						if base == 0 {
+							base = int64(len(out.buf))
+						}
+						if err := writeAllAt(out.f, out.heap, base); err != nil {
+							out.munmap()
+							return err
+						}
+						out.heap = nil
+					}
+				}
+			} else if out.f != nil {
+				if _, err := out.f.Write(out.buf); err != nil {
+					out.munmap()
+					return err
+				}
+				if len(out.heap) != 0 {
+					if _, err := out.f.Write(out.heap); err != nil {
+						out.munmap()
+						return err
+					}
+					out.heap = nil
+				}
+			}
+			out.munmap()
+			out.isAnon = false
+		} else {
+			out.copyHeap()
+			out.purgeSignatureCache()
+			out.munmap()
+		}
 	}
 	if out.f == nil {
 		return nil
@@ -135,6 +262,12 @@ func (out *OutBuf) Close() error {
 func (out *OutBuf) ErrorClose() {
 	if out.isView {
 		panic(viewCloseError)
+	}
+	if out.bgDone != nil {
+		close(out.bgCh)
+		<-out.bgDone
+		out.bgCh = nil
+		out.bgDone = nil
 	}
 	if out.f == nil {
 		return
@@ -193,7 +326,11 @@ func (out *OutBuf) writeLoc(lenToWrite int64) (int64, []byte) {
 	}
 
 	// Not enough space in the mmaped area, write to heap area instead.
-	heapPos := out.off - bufLen
+	heapBase := out.heapBase
+	if heapBase == 0 {
+		heapBase = bufLen
+	}
+	heapPos := out.off - heapBase
 	heapLen := int64(len(out.heap))
 	lenNeeded := heapPos + lenToWrite
 	if lenNeeded > heapLen { // do we need to grow the heap storage?
@@ -204,12 +341,17 @@ func (out *OutBuf) writeLoc(lenToWrite int64) (int64, []byte) {
 		}
 		// See if our heap would grow to be too large, and if so, copy it to the end
 		// of the mmapped area.
-		if heapLen > maxOutBufHeapLen && out.copyHeap() {
+		if !out.isAnon && heapLen > maxOutBufHeapLen && out.copyHeap() {
 			heapPos -= heapLen
 			lenNeeded = heapPos + lenToWrite
 			heapLen = 0
 		}
-		out.heap = append(out.heap, make([]byte, lenNeeded-heapLen)...)
+		if int64(cap(out.heap)) < lenNeeded {
+			out.heap = slices.Grow(out.heap, int(lenNeeded-heapLen))
+		}
+		oldLen := len(out.heap)
+		out.heap = out.heap[:lenNeeded]
+		clear(out.heap[oldLen:])
 	}
 	return heapPos, out.heap
 }

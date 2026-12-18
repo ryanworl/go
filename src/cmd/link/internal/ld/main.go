@@ -468,51 +468,119 @@ func Main(arch *sys.Arch, theArch Arch) {
 	ctxt.dodata(symGroupType)
 	bench.Start("address")
 	order := ctxt.address()
-	bench.Start("dwarfcompress")
-	dwarfcompress(ctxt)
-	bench.Start("layout")
-	filesize := ctxt.layout(order)
+	canPipeline := runtime.GOOS == "linux" && ctxt.IsELF && !ctxt.IsExternal() &&
+		ctxt.compressDWARF && !*FlagSplitDWARF && ctxt.Arch.Family != sys.Wasm &&
+		thearch.Asmb == nil && *flagOutfile != os.DevNull &&
+		len(order) >= 2 && order[len(order)-1] == &Segdwarf && len(dwarfp) > 0
 
-	// Write out the output file.
-	// It is split into two parts (Asmb and Asmb2). The first
-	// part writes most of the content (sections and segments),
-	// for which we have computed the size and offset, in a
-	// mmap'd region. The second part writes more content, for
-	// which we don't know the size.
-	if ctxt.Arch.Family != sys.Wasm {
-		// Don't mmap if we're building for Wasm. Wasm file
-		// layout is very different so filesize is meaningless.
-		if err := ctxt.Out.Mmap(filesize); err != nil {
+	if canPipeline {
+		bench.Start("layout")
+		nonDwarfSize := ctxt.layout(order[:len(order)-1])
+		if err := ctxt.Out.AllocAnon(nonDwarfSize); err != nil {
 			Exitf("mapping output file failed: %v", err)
 		}
-	}
-	if *FlagSplitDWARF && ctxt.IsInternal() {
-		dsym := filepath.Join(*flagOutfile+".dSYM", "Contents", "Resources", "DWARF", filepath.Base(*flagOutfile))
-		if err := os.MkdirAll(filepath.Dir(dsym), 0777); err != nil {
-			Exitf("cannot create dSYM dir: %v", err)
-		}
-		ctxt.OutDWARF = NewOutBuf(ctxt.Arch)
-		if err := ctxt.OutDWARF.Open(dsym); err != nil {
-			Exitf("cannot create %s: %v", dsym, err)
-		}
-		if err := ctxt.OutDWARF.Mmap(Segdwarf.Fileoff + Segdwarf.Filelen); err != nil {
-			Exitf("mapping output DWARF file failed: %v", err)
-		}
-	}
-	// asmb will redirect symbols to the output file mmap, and relocations
-	// will be applied directly there.
-	bench.Start("Asmb")
-	asmb(ctxt)
-	exitIfErrors()
 
-	// Generate additional symbols for the native symbol table just prior
-	// to code generation.
-	bench.Start("GenSymsLate")
-	if thearch.GenSymsLate != nil {
-		thearch.GenSymsLate(ctxt, ctxt.loader)
-	}
+		// Overlap parallel DWARF compression (read-only on ldr) with writing
+		// all non-DWARF segments and FIPS checksum computation.
+		bench.Start("dwarfcompress")
+		var compressed [][]byte
+		dwarfDone := make(chan struct{})
+		go func() {
+			compressed = startDwarfCompress(ctxt)
+			close(dwarfDone)
+		}()
 
-	asmbfips(ctxt, *flagFipso)
+		asmbNonDwarf(ctxt)
+		asmbfips(ctxt, *flagFipso)
+		// Flush immutable non-DWARF segments to disk in the background while
+		// DWARF compression and Asmb2 finish.
+		ctxt.Out.StartBgWrite(Segtext.Fileoff, nonDwarfSize)
+
+		<-dwarfDone
+		exitIfErrors()
+
+		finishDwarfCompress(ctxt, compressed)
+		ctxt.layoutOne(order[len(order)-2], &Segdwarf)
+
+		bench.Start("Asmb")
+		ldr := ctxt.loader
+		allDirect := ctxt.Out.bgCh != nil
+		if allDirect {
+			for _, si := range dwarfp {
+				if len(si.syms) != 1 {
+					allDirect = false
+					break
+				}
+				rel := ldr.Relocs(si.syms[0])
+				if rel.Count() != 0 {
+					allDirect = false
+					break
+				}
+			}
+		}
+		if allDirect {
+			for _, si := range dwarfp {
+				s := si.syms[0]
+				fileOff := int64(Segdwarf.Fileoff + uint64(ldr.SymValue(s)) - Segdwarf.Vaddr)
+				ctxt.Out.QueueBgWrite(ldr.Data(s), fileOff)
+			}
+			ctxt.Out.SetHeapBase(int64(Segdwarf.Fileoff + Segdwarf.Filelen))
+		} else {
+			// Render DWARF into an in-memory buffer so parallel writeBlocks
+			// never writes past ctxt.Out.buf (which ends at nonDwarfSize and
+			// may be read concurrently by StartBgWrite).
+			dwarfBuf := make([]byte, Segdwarf.Filelen)
+			dwarfOut := &OutBuf{arch: ctxt.Arch, buf: dwarfBuf}
+			dwarfblk(ctxt, dwarfOut, int64(Segdwarf.Vaddr), int64(Segdwarf.Filelen))
+			if ctxt.Out.bgCh != nil {
+				ctxt.Out.QueueBgWrite(dwarfBuf, int64(Segdwarf.Fileoff))
+				ctxt.Out.SetHeapBase(int64(Segdwarf.Fileoff + Segdwarf.Filelen))
+			} else {
+				ctxt.Out.SeekSet(int64(Segdwarf.Fileoff))
+				ctxt.Out.Write(dwarfBuf)
+			}
+		}
+		exitIfErrors()
+
+		bench.Start("GenSymsLate")
+		if thearch.GenSymsLate != nil {
+			thearch.GenSymsLate(ctxt, ctxt.loader)
+		}
+	} else {
+		bench.Start("dwarfcompress")
+		dwarfcompress(ctxt)
+		bench.Start("layout")
+		filesize := ctxt.layout(order)
+
+		if ctxt.Arch.Family != sys.Wasm {
+			if err := ctxt.Out.Mmap(filesize); err != nil {
+				Exitf("mapping output file failed: %v", err)
+			}
+		}
+		if *FlagSplitDWARF && ctxt.IsInternal() {
+			dsym := filepath.Join(*flagOutfile+".dSYM", "Contents", "Resources", "DWARF", filepath.Base(*flagOutfile))
+			if err := os.MkdirAll(filepath.Dir(dsym), 0777); err != nil {
+				Exitf("cannot create dSYM dir: %v", err)
+			}
+			ctxt.OutDWARF = NewOutBuf(ctxt.Arch)
+			if err := ctxt.OutDWARF.Open(dsym); err != nil {
+				Exitf("cannot create %s: %v", dsym, err)
+			}
+			if err := ctxt.OutDWARF.Mmap(Segdwarf.Fileoff + Segdwarf.Filelen); err != nil {
+				Exitf("mapping output DWARF file failed: %v", err)
+			}
+		}
+		bench.Start("Asmb")
+		asmb(ctxt)
+		exitIfErrors()
+
+		bench.Start("GenSymsLate")
+		if thearch.GenSymsLate != nil {
+			thearch.GenSymsLate(ctxt, ctxt.loader)
+		}
+
+		asmbfips(ctxt, *flagFipso)
+	}
 
 	bench.Start("Asmb2")
 	asmb2(ctxt)
