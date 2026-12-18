@@ -52,6 +52,8 @@ type pkgReader struct {
 	// but bitwise inverted so we can detect if we're missing the entry
 	// or not.
 	newindex []index
+
+	freeReaders []*reader
 }
 
 func newPkgReader(pr pkgbits.PkgDecoder) *pkgReader {
@@ -92,6 +94,28 @@ func (pr *pkgReader) newReader(k pkgbits.SectionKind, idx index, marker pkgbits.
 	return &reader{
 		Decoder: pr.NewDecoder(k, idx, marker),
 		p:       pr,
+	}
+}
+
+func (pr *pkgReader) tempReader(k pkgbits.SectionKind, idx index, marker pkgbits.SyncMarker) *reader {
+	var r *reader
+	if n := len(pr.freeReaders); n > 0 {
+		r = pr.freeReaders[n-1]
+		pr.freeReaders[n-1] = nil
+		pr.freeReaders = pr.freeReaders[:n-1]
+	} else {
+		r = new(reader)
+	}
+	r.Decoder = pr.TempDecoder(k, idx, marker)
+	r.p = pr
+	return r
+}
+
+func (pr *pkgReader) retireReader(r *reader) {
+	pr.RetireDecoder(&r.Decoder)
+	*r = reader{}
+	if len(pr.freeReaders) < 64 {
+		pr.freeReaders = append(pr.freeReaders, r)
 	}
 }
 
@@ -276,7 +300,8 @@ func (pr *pkgReader) posBaseIdx(idx index) *src.PosBase {
 		return b
 	}
 
-	r := pr.newReader(pkgbits.SectionPosBase, idx, pkgbits.SyncPosBase)
+	r := pr.tempReader(pkgbits.SectionPosBase, idx, pkgbits.SyncPosBase)
+	defer pr.retireReader(r)
 	var b *src.PosBase
 
 	absFilename := r.String()
@@ -357,7 +382,9 @@ func (pr *pkgReader) pkgIdx(idx index) *types.Pkg {
 		return pkg
 	}
 
-	pkg := pr.newReader(pkgbits.SectionPkg, idx, pkgbits.SyncPkgDef).doPkg()
+	r := pr.tempReader(pkgbits.SectionPkg, idx, pkgbits.SyncPkgDef)
+	pkg := r.doPkg()
+	pr.retireReader(r)
 	pr.pkgs[idx] = pkg
 	return pkg
 }
@@ -434,7 +461,8 @@ func (pr *pkgReader) typIdx(info typeInfo, dict *readerDict, wrapped bool) *type
 		return typ
 	}
 
-	r := pr.newReader(pkgbits.SectionType, idx, pkgbits.SyncTypeIdx)
+	r := pr.tempReader(pkgbits.SectionType, idx, pkgbits.SyncTypeIdx)
+	defer pr.retireReader(r)
 	r.dict = dict
 
 	typ := r.doTyp()
@@ -696,9 +724,10 @@ func (pr *pkgReader) objIdx(idx index, implicits, explicits []*types.Type, shape
 // Other sources of internal failure (such as duplicate definitions) still fail
 // the build.
 func (pr *pkgReader) objIdxMayFail(idx index, implicits, explicits []*types.Type, shaped bool) (ir.Node, error) {
-	rname := pr.newReader(pkgbits.SectionName, idx, pkgbits.SyncObject1)
+	rname := pr.tempReader(pkgbits.SectionName, idx, pkgbits.SyncObject1)
 	_, sym := rname.qualifiedIdent()
 	tag := pkgbits.CodeObj(rname.Code(pkgbits.SyncCodeObj))
+	pr.retireReader(rname)
 
 	if tag == pkgbits.ObjStub {
 		assert(!sym.IsBlank())
@@ -725,8 +754,10 @@ func (pr *pkgReader) objIdxMayFail(idx index, implicits, explicits []*types.Type
 		return sym.Def.(*ir.Name), nil
 	}
 
-	r := pr.newReader(pkgbits.SectionObj, idx, pkgbits.SyncObject1)
-	rext := pr.newReader(pkgbits.SectionObjExt, idx, pkgbits.SyncObject1)
+	r := pr.tempReader(pkgbits.SectionObj, idx, pkgbits.SyncObject1)
+	defer pr.retireReader(r)
+	rext := pr.tempReader(pkgbits.SectionObjExt, idx, pkgbits.SyncObject1)
+	defer pr.retireReader(rext)
 
 	r.dict = dict
 	rext.dict = dict
@@ -833,7 +864,7 @@ func (pr *pkgReader) objIdxMayFail(idx index, implicits, explicits []*types.Type
 				setType(name, shapeSig(name.Func, r.dict))
 			} else {
 				todoDicts = append(todoDicts, func() {
-					r.dict.shapedObj = pr.objIdx(idx, implicits, explicits, true).(*ir.Name)
+					dict.shapedObj = pr.objIdx(idx, implicits, explicits, true).(*ir.Name)
 				})
 			}
 		}
@@ -860,7 +891,7 @@ func (pr *pkgReader) objIdxMayFail(idx index, implicits, explicits []*types.Type
 
 		if r.hasTypeParams() && !r.dict.shaped {
 			todoDicts = append(todoDicts, func() {
-				r.dict.shapedObj = pr.objIdx(idx, implicits, explicits, true).(*ir.Name)
+				dict.shapedObj = pr.objIdx(idx, implicits, explicits, true).(*ir.Name)
 			})
 		}
 
@@ -1029,7 +1060,8 @@ func Shapify(targ *types.Type, basic bool) *types.Type {
 
 // objDictIdx reads and returns the specified object dictionary.
 func (pr *pkgReader) objDictIdx(sym *types.Sym, idx index, implicits, explicits []*types.Type, shaped bool) (*readerDict, error) {
-	r := pr.newReader(pkgbits.SectionObjDict, idx, pkgbits.SyncObject1)
+	r := pr.tempReader(pkgbits.SectionObjDict, idx, pkgbits.SyncObject1)
+	defer pr.retireReader(r)
 
 	dict := readerDict{
 		shaped: shaped,
@@ -1315,6 +1347,7 @@ func (r *reader) linkname(name *ir.Name) {
 		std := r.Bool()
 		sym := name.Sym()
 		sym.Linkname = linkname
+		sym.ResetLinksyms()
 		if sym.Pkg == types.LocalPkg && linkname != "" {
 			// Mark linkname in the current package. We don't mark the
 			// ones that are imported and propagated (e.g. through

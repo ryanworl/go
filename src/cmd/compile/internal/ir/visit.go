@@ -122,8 +122,18 @@ func Visit(n Node, visit func(Node)) {
 
 // VisitList calls Visit(x, visit) for each node x in the list.
 func VisitList(list Nodes, visit func(Node)) {
+	if len(list) == 0 {
+		return
+	}
+	var do func(Node) bool
+	do = func(x Node) bool {
+		visit(x)
+		return DoChildren(x, do)
+	}
 	for _, x := range list {
-		Visit(x, visit)
+		if x != nil {
+			do(x)
+		}
 	}
 }
 
@@ -148,11 +158,18 @@ func Any(n Node, cond func(Node) bool) bool {
 	if n == nil {
 		return false
 	}
+	if cond(n) {
+		return true
+	}
+	switch n.(type) {
+	case *Name, *BasicLit, *NilExpr, *Ident, *BranchStmt:
+		return false
+	}
 	var do func(Node) bool
 	do = func(x Node) bool {
 		return cond(x) || DoChildren(x, do)
 	}
-	return do(n)
+	return DoChildren(n, do)
 }
 
 // EditChildren edits the child nodes of n, replacing each child x with edit(x).

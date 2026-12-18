@@ -190,6 +190,7 @@ type inlClosureState struct {
 	useCounts map[*ir.Func]int       // shared among all InlClosureStates
 	parens    []*ir.ParenExpr
 	bigCaller bool
+	markFn    func(ir.Node) ir.Node
 }
 
 // resolve attempts to resolve a call to a potentially inlineable callee
@@ -266,9 +267,9 @@ func (s *inlClosureState) mark(n ir.Node) ir.Node {
 
 	// can't wrap TailCall's child into ParenExpr
 	if t, ok := n.(*ir.TailCallStmt); ok {
-		ir.EditChildren(t.Call, s.mark)
+		ir.EditChildren(t.Call, s.markFn)
 	} else {
-		ir.EditChildren(n, s.mark)
+		ir.EditChildren(n, s.markFn)
 	}
 
 	if ok {
@@ -290,7 +291,10 @@ func (s *inlClosureState) mark(n ir.Node) ir.Node {
 // parenthesize applies s.mark to all the nodes within
 // s.fn to mark calls and simplify rewriting them in place.
 func (s *inlClosureState) parenthesize() {
-	ir.EditChildren(s.fn, s.mark)
+	if s.markFn == nil {
+		s.markFn = s.mark
+	}
+	ir.EditChildren(s.fn, s.markFn)
 }
 
 func (s *inlClosureState) unparenthesize() {

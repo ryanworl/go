@@ -156,7 +156,7 @@ func Info(ctxt *obj.Link, fnsym *obj.LSym, infosym *obj.LSym, curfn obj.Func) (s
 	}
 	fnsym.Func().Autot = nil
 
-	var varScopes []ir.ScopeID
+	varScopes := make([]ir.ScopeID, 0, len(decls))
 	for _, decl := range decls {
 		pos := declPos(decl)
 		varScopes = append(varScopes, findScope(fn.Marks, pos))
@@ -197,7 +197,9 @@ func createDwarfVars(fnsym *obj.LSym, complexOK bool, fn *ir.Func, apDecls []*ir
 	// differs from the variable itself (e.g., PAUTO vs PPARAMOUT for the same
 	// logical variable). Without this, the dcl loop could create duplicate
 	// conservative entries for names that are already covered by a complex var.
-	seen := make(map[*ir.Name]bool)
+	decls = make([]*ir.Name, 0, len(apDecls))
+	vars = make([]*dwarf.Var, 0, len(apDecls))
+	seen := make(map[*ir.Name]bool, len(apDecls))
 	markVarSeen := func(n *ir.Name, varID ssa.VarID) {
 		seen[n] = true
 		if debug != nil && int(varID) < len(debug.VarSlots) {

@@ -294,24 +294,55 @@ func (w *walkState) ascompatee(op ir.Op, nl, nr []ir.Node) []ir.Node {
 		base.Fatalf("assignment operands mismatch: %+v / %+v", ir.Nodes(nl), ir.Nodes(nr))
 	}
 
+	// Fast path for single direct-variable assignment: no earlier assignment
+	// can affect it, and an ONAME lvalue has no init statements or subexpressions.
+	if len(nl) == 1 && nl[0].Op() == ir.ONAME {
+		l, r := nl[0], nr[0]
+		if op == ir.ORETURN && ir.SameSafeExpr(l, r) {
+			return nil
+		}
+		var late ir.Nodes
+		w.appendWalkStmt(&late, w.convas(ir.NewAssignStmt(base.Pos, l, r), &late))
+		return late
+	}
+
 	var assigned ir.NameSet
 	var memWrite, deferResultWrite bool
 
 	// affected reports whether expression n could be affected by
 	// the assignments applied so far.
+	var affectedCond func(n ir.Node) bool
 	affected := func(n ir.Node) bool {
 		if deferResultWrite {
 			return true
 		}
-		return ir.Any(n, func(n ir.Node) bool {
-			if n.Op() == ir.ONAME && assigned.Has(n.(*ir.Name)) {
-				return true
-			}
-			if memWrite && readsMemory(n) {
-				return true
-			}
+		if !memWrite && len(assigned) == 0 {
 			return false
-		})
+		}
+		switch n.Op() {
+		case ir.ONAME:
+			name := n.(*ir.Name)
+			if assigned.Has(name) {
+				return true
+			}
+			return memWrite && name.Class != ir.PFUNC && (name.Addrtaken() || !name.OnStack())
+		case ir.OLITERAL, ir.ONIL:
+			if len(n.Init()) == 0 {
+				return false
+			}
+		}
+		if affectedCond == nil {
+			affectedCond = func(n ir.Node) bool {
+				if n.Op() == ir.ONAME && assigned.Has(n.(*ir.Name)) {
+					return true
+				}
+				if memWrite && readsMemory(n) {
+					return true
+				}
+				return false
+			}
+		}
+		return ir.Any(n, affectedCond)
 	}
 
 	// If a needed expression may be affected by an
@@ -385,6 +416,10 @@ func (w *walkState) ascompatee(op ir.Op, nl, nr []ir.Node) []ir.Node {
 
 		w.appendWalkStmt(&late, w.convas(ir.NewAssignStmt(base.Pos, lorig, r), &late))
 
+		if i == len(nl)-1 {
+			break
+		}
+
 		// Check for reasons why we may need to compute later expressions
 		// before this assignment happens.
 
@@ -421,6 +456,9 @@ func (w *walkState) ascompatee(op ir.Op, nl, nr []ir.Node) []ir.Node {
 		assigned.Add(name)
 	}
 
+	if len(early) == 0 {
+		return late
+	}
 	early.Append(late.Take()...)
 	return early
 }

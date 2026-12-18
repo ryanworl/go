@@ -34,7 +34,7 @@ func PkgLinksym(prefix, name string, abi obj.ABI) *obj.LSym {
 		return linksym(prefix, "_", abi)
 	}
 	sep := "."
-	if ReservedImports[prefix] {
+	if prefix == "go" || prefix == "type" {
 		sep = ":"
 	}
 	return linksym(prefix, prefix+sep+name, abi)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/ir"
@@ -36,7 +37,7 @@ func assembleInlines(fnsym *obj.LSym, dwVars []*dwarf.Var) dwarf.InlCalls {
 	}
 
 	// This maps inline index (from Ctxt.InlTree) to index in inlcalls.Calls
-	imap := make(map[int]int)
+	var imap map[int]int
 
 	// Walk progs to build up the InlCalls data structure
 	var prevpos src.XPos
@@ -46,6 +47,9 @@ func assembleInlines(fnsym *obj.LSym, dwVars []*dwarf.Var) dwarf.InlCalls {
 		}
 		ii := posInlIndex(p.Pos)
 		if ii >= 0 {
+			if imap == nil {
+				imap = make(map[int]int)
+			}
 			insertInlCall(&inlcalls, ii, imap)
 		}
 		prevpos = p.Pos
@@ -54,12 +58,54 @@ func assembleInlines(fnsym *obj.LSym, dwVars []*dwarf.Var) dwarf.InlCalls {
 	// A call-site marker has a position in the caller, not the callee. An
 	// otherwise empty callee therefore cannot be discovered from positions.
 	for _, mark := range fnsym.Func().InlMarks {
+		if imap == nil {
+			imap = make(map[int]int)
+		}
 		insertInlCall(&inlcalls, int(mark.Index()), imap)
+	}
+
+	// Fast path: no inlined calls discovered in progs/marks and no inlined vars.
+	if len(inlcalls.Calls) == 0 {
+		hasInlVar := false
+		for _, dwv := range dwVars {
+			if dwv.InlIndex != 0 {
+				hasInlVar = true
+				break
+			}
+		}
+		if !hasInlVar {
+			if !fnsym.WasInlined() {
+				for j, v := range dwVars {
+					v.ChildIndex = int32(j)
+				}
+			} else if len(dwVars) > 0 {
+				m := makePreinlineDclMap(fnsym)
+				synthCount := len(m)
+				for _, v := range dwVars {
+					vp := varPos{
+						DeclName: v.Name,
+						DeclFile: v.DeclFile,
+						DeclLine: v.DeclLine,
+						DeclCol:  v.DeclCol,
+					}
+					synthesized := strings.HasPrefix(v.Name, "~") || v.Name == "_"
+					if idx, found := m[vp]; found {
+						v.ChildIndex = int32(idx)
+						v.IsInAbstract = !synthesized
+					} else {
+						v.ChildIndex = int32(synthCount)
+						synthCount++
+					}
+				}
+			}
+			return inlcalls
+		}
+		imap = make(map[int]int)
 	}
 
 	// This is used to partition DWARF vars by inline index. Vars not
 	// produced by the inliner will wind up in the vmap[0] entry.
-	vmap := make(map[int32][]*dwarf.Var)
+	vmap := make(map[int32][]*dwarf.Var, len(inlcalls.Calls)+1)
 
 	// Now walk the dwarf vars and partition them based on whether they
 	// were produced by the inliner (dwv.InlIndex > 0) or were original
@@ -276,9 +322,14 @@ func AbstractFunc(fn *obj.LSym) {
 // position/name. NB: the recipe for computing variable pos/file/line
 // needs to be kept in sync with the similar code in gc.createSimpleVars
 // and related functions.
+var preinlineDclMapCache sync.Map // *obj.LSym -> map[varPos]int
+
 func makePreinlineDclMap(fnsym *obj.LSym) map[varPos]int {
+	if cached, ok := preinlineDclMapCache.Load(fnsym); ok {
+		return cached.(map[varPos]int)
+	}
 	dcl := preInliningDcls(fnsym)
-	m := make(map[varPos]int)
+	m := make(map[varPos]int, len(dcl))
 	for i, n := range dcl {
 		pos := base.Ctxt.InnermostPos(n.Pos())
 		vp := varPos{
@@ -293,6 +344,7 @@ func makePreinlineDclMap(fnsym *obj.LSym) map[varPos]int {
 		}
 		m[vp] = i
 	}
+	preinlineDclMapCache.Store(fnsym, m)
 	return m
 }
 

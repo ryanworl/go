@@ -8,6 +8,7 @@ import (
 	"cmd/compile/internal/base"
 	"cmd/internal/obj"
 	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
@@ -41,6 +42,7 @@ type Sym struct {
 	Def Object
 
 	flags bitset8
+	lsyms [obj.ABICount]atomic.Pointer[obj.LSym]
 }
 
 const (
@@ -83,14 +85,31 @@ func (sym *Sym) Linksym() *obj.LSym {
 // higher-level abstraction that directly returns the linker symbol
 // for a named object. For example, (*ir.Name).LinksymABI(abi) instead
 // of (*ir.Name).Sym().LinksymABI(abi).
+func (sym *Sym) ResetLinksyms() {
+	for i := range sym.lsyms {
+		sym.lsyms[i].Store(nil)
+	}
+}
+
 func (sym *Sym) LinksymABI(abi obj.ABI) *obj.LSym {
 	if sym == nil {
 		base.Fatalf("nil symbol")
 	}
-	if sym.Linkname != "" {
-		return base.Linkname(sym.Linkname, abi)
+	if int(abi) < len(sym.lsyms) {
+		if ls := sym.lsyms[abi].Load(); ls != nil {
+			return ls
+		}
 	}
-	return base.PkgLinksym(sym.Pkg.Prefix, sym.Name, abi)
+	var ls *obj.LSym
+	if sym.Linkname != "" {
+		ls = base.Linkname(sym.Linkname, abi)
+	} else {
+		ls = base.PkgLinksym(sym.Pkg.Prefix, sym.Name, abi)
+	}
+	if int(abi) < len(sym.lsyms) {
+		sym.lsyms[abi].Store(ls)
+	}
+	return ls
 }
 
 // CompareSyms return the ordering of a and b, as for [cmp.Compare].

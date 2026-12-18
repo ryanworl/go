@@ -5,9 +5,7 @@
 package liveness
 
 import (
-	"fmt"
 	"internal/abi"
-
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/bitvec"
 	"cmd/compile/internal/ir"
@@ -15,36 +13,21 @@ import (
 	"cmd/compile/internal/ssa"
 	"cmd/compile/internal/ssa/ssaop"
 	"cmd/internal/obj"
+	"fmt"
 )
 
-// Argument liveness tracking.
+// This file computes the liveness information of register argument spill slots.
 //
-// For arguments passed in registers, this file tracks if their spill slots
-// are live for runtime traceback. An argument spill slot is live at a PC
-// if we know that an actual value has stored into it at or before this point.
+// In the register ABI, arguments are passed in registers. For debugging and
+// traceback printing, the callee may spill register arguments to the stack
+// slots reserved for them. For traceback printing, we need to know which
+// register argument spill slots are live (have been spilled) at each PC.
 //
-// Stack args are always live and not tracked in this code. Stack args are
-// laid out before register spill slots, so we emit the smallest offset that
-// needs tracking. Slots before that offset are always live. That offset is
-// usually the offset of the first spill slot. But if the first spill slot is
-// always live (e.g. if it is address-taken), it will be the offset of a later
-// one.
-//
-// The liveness information is emitted as a FUNCDATA and a PCDATA.
-//
-// FUNCDATA format:
-// - start (smallest) offset that needs tracking (1 byte)
-// - a list of bitmaps.
-//   In a bitmap bit i is set if the i-th spill slot is live.
-//
-// At a PC where the liveness info changes, a PCDATA indicates the
-// byte offset of the liveness map in the FUNCDATA. PCDATA -1 is a
-// special case indicating all slots are live (for binary size
-// saving).
+// Because there are at most 10 tracked argument slots, each liveness vector fits
+// in a uint16 bitmask.
 
-const allLiveIdx = -1
+const allLiveIdx = -1 // special index for all args live
 
-// name and offset
 type nameOff struct {
 	n   *ir.Name
 	off int64
@@ -53,50 +36,40 @@ type nameOff struct {
 func (a nameOff) FrameOffset() int64 { return a.n.FrameOffset() + a.off }
 func (a nameOff) String() string     { return fmt.Sprintf("%v+%d", a.n, a.off) }
 
-type blockArgEffects struct {
-	livein  bitvec.BitVec // variables live at block entry
-	liveout bitvec.BitVec // variables live at block exit
-}
-
 type argLiveness struct {
-	fn   *ir.Func
-	f    *ssa.Func
-	args []nameOff         // name and offset of spill slots
-	idx  map[nameOff]int32 // index in args
+	fn *ir.Func
+	f  *ssa.Func
 
-	be []blockArgEffects // indexed by block ID
+	args []nameOff // register arg spill slots (len <= 10)
 
-	bvset bvecSet // Set of liveness bitmaps, used for uniquifying.
+	// Packed per-block liveness bitmasks indexed by Block.ID:
+	// low 16 bits = livein, high 16 bits = liveout.
+	be []int32
 
-	// Liveness map indices at each Value (where it changes) and Block entry.
-	// During the computation the indices are temporarily index to bvset.
-	// At the end they will be index (offset) to the output funcdata (changed
-	// in (*argLiveness).emit).
-	blockIdx map[ssa.ID]int
+	// Unique non-all-live masks in insertion order.
+	uniq []uint16
+
+	// Liveness map indices at each Block entry (indexed by Block.ID)
+	// and at each Value where it changes.
+	blockIdx []int
 	valueIdx map[ssa.ID]int
 }
 
 // ArgLiveness computes the liveness information of register argument spill slots.
 // An argument's spill slot is "live" if we know it contains a meaningful value,
 // that is, we have stored the register value to it.
-// Returns the liveness map indices at each Block entry and at each Value (where
-// it changes).
-func ArgLiveness(fn *ir.Func, f *ssa.Func, pp *objw.Progs) (blockIdx, valueIdx map[ssa.ID]int) {
+// Returns the liveness map indices at each Block entry (indexed by Block.ID) and
+// at each Value (where it changes).
+func ArgLiveness(fn *ir.Func, f *ssa.Func, pp *objw.Progs) (blockIdx []int, valueIdx map[ssa.ID]int) {
 	if f.OwnAux.ABIInfo().InRegistersUsed() == 0 || base.Flag.N != 0 {
 		// No register args. Nothing to emit.
 		// Or if -N is used we spill everything upfront so it is always live.
 		return nil, nil
 	}
 
-	lv := &argLiveness{
-		fn:       fn,
-		f:        f,
-		idx:      make(map[nameOff]int32),
-		be:       make([]blockArgEffects, f.NumBlocks()),
-		blockIdx: make(map[ssa.ID]int),
-		valueIdx: make(map[ssa.ID]int),
-	}
-	// Gather all register arg spill slots.
+	// Gather all register arg spill slots onto the stack before allocating anything.
+	var argsBuf [10]nameOff
+	args := argsBuf[:0]
 	for _, a := range f.OwnAux.ABIInfo().InParams() {
 		n := a.Name
 		if n == nil || len(a.Registers) == 0 {
@@ -109,11 +82,14 @@ func ArgLiveness(fn *ir.Func, f *ssa.Func, pp *objw.Progs) (blockIdx, valueIdx m
 				// offsets no larger than 255.
 				continue
 			}
-			lv.args = append(lv.args, nameOff{n, off})
+			args = append(args, nameOff{n, off})
+			if len(args) == 10 {
+				break // We print no more than 10 args.
+			}
 		}
-	}
-	if len(lv.args) > 10 {
-		lv.args = lv.args[:10] // We print no more than 10 args.
+		if len(args) == 10 {
+			break
+		}
 	}
 
 	// We spill address-taken or non-SSA-able value upfront, so they are always live.
@@ -121,72 +97,91 @@ func ArgLiveness(fn *ir.Func, f *ssa.Func, pp *objw.Progs) (blockIdx, valueIdx m
 
 	// We'll emit the smallest offset for the slots that need liveness info.
 	// No need to include a slot with a lower offset if it is always live.
-	for len(lv.args) > 0 && alwaysLive(lv.args[0].n) {
-		lv.args = lv.args[1:]
+	for len(args) > 0 && alwaysLive(args[0].n) {
+		args = args[1:]
 	}
-	if len(lv.args) == 0 {
-		return // everything is always live
-	}
-
-	for i, a := range lv.args {
-		lv.idx[a] = int32(i)
+	if len(args) == 0 {
+		return nil, nil // everything is always live
 	}
 
-	nargs := int32(len(lv.args))
-	bulk := bitvec.NewBulk(nargs, int32(len(f.Blocks)*2))
+	nargs := uint(len(args))
+	allMask := uint16((uint32(1) << nargs) - 1)
+	nb := f.NumBlocks()
+
+	beSlice := f.Cache.AllocInt32Slice(nb)
+	defer f.Cache.FreeInt32Slice(beSlice)
+
+	var uniqBuf [16]uint16
+	lv := argLiveness{
+		fn:       fn,
+		f:        f,
+		args:     args,
+		be:       beSlice,
+		uniq:     uniqBuf[:0],
+		blockIdx: make([]int, nb),
+	}
+
+	// Initialize all blocks to all 1s so we can AND them.
+	allPacked := int32(uint32(allMask) | (uint32(allMask) << 16))
 	for _, b := range f.Blocks {
-		be := &lv.be[b.ID]
-		be.livein = bulk.Next()
-		be.liveout = bulk.Next()
-
-		// initialize to all 1s, so we can AND them
-		be.livein.Not()
-		be.liveout.Not()
+		lv.be[b.ID] = allPacked
 	}
 
-	entrybe := &lv.be[f.Entry.ID]
-	entrybe.livein.Clear()
+	var entryIn uint16
 	for i, a := range lv.args {
 		if alwaysLive(a.n) {
-			entrybe.livein.Set(int32(i))
+			entryIn |= uint16(1) << uint(i)
 		}
 	}
+	lv.be[f.Entry.ID] = int32(uint32(entryIn) | (uint32(allMask) << 16))
 
 	// Visit blocks in reverse-postorder, compute block effects.
 	po := f.Postorder()
 	for i := len(po) - 1; i >= 0; i-- {
 		b := po[i]
-		be := &lv.be[b.ID]
+		livein := uint16(uint32(lv.be[b.ID]) & 0xffff)
 
 		// A slot is live at block entry if it is live in all predecessors.
 		for _, pred := range b.Preds {
 			pb := pred.Block()
-			be.livein.And(be.livein, lv.be[pb.ID].liveout)
+			livein &= uint16(uint32(lv.be[pb.ID]) >> 16)
 		}
 
-		be.liveout.Copy(be.livein)
+		liveout := livein
 		for _, v := range b.Values {
-			lv.valueEffect(v, be.liveout)
+			liveout, _ = lv.valueEffect(v, liveout)
 		}
+		lv.be[b.ID] = int32(uint32(livein) | (uint32(liveout) << 16))
 	}
 
 	// Coalesce identical live vectors. Compute liveness indices at each PC
 	// where it changes.
-	live := bitvec.New(nargs)
-	addToSet := func(bv bitvec.BitVec) (int, bool) {
-		if bv.Count() == int(nargs) { // special case for all live
-			return allLiveIdx, false
+	addToSet := func(mask uint16) int {
+		if mask == allMask { // special case for all live
+			return allLiveIdx
 		}
-		return lv.bvset.add(bv)
+		for idx, u := range lv.uniq {
+			if u == mask {
+				return idx
+			}
+		}
+		idx := len(lv.uniq)
+		lv.uniq = append(lv.uniq, mask)
+		return idx
 	}
-	for _, b := range lv.f.Blocks {
-		be := &lv.be[b.ID]
-		lv.blockIdx[b.ID], _ = addToSet(be.livein)
 
-		live.Copy(be.livein)
+	for _, b := range lv.f.Blocks {
+		packed := uint32(lv.be[b.ID])
+		livein := uint16(packed & 0xffff)
+		liveout := uint16(packed >> 16)
+		lv.blockIdx[b.ID] = addToSet(livein)
+
+		live := livein
 		var lastv *ssa.Value
 		for i, v := range b.Values {
-			if lv.valueEffect(v, live) {
+			var changed bool
+			live, changed = lv.valueEffect(v, live)
+			if changed {
 				// Record that liveness changes but not emit a map now.
 				// For a sequence of StoreRegs we only need to emit one
 				// at last.
@@ -196,21 +191,16 @@ func ArgLiveness(fn *ir.Func, f *ssa.Func, pp *objw.Progs) (blockIdx, valueIdx m
 				// Emit the liveness map if it may fault or at the end of
 				// the block. We may need a traceback if the instruction
 				// may cause a panic.
-				var added bool
-				lv.valueIdx[lastv.ID], added = addToSet(live)
-				if added {
-					// live is added to bvset and we cannot modify it now.
-					// Make a copy.
-					t := live
-					live = bitvec.New(nargs)
-					live.Copy(t)
+				if lv.valueIdx == nil {
+					lv.valueIdx = make(map[ssa.ID]int)
 				}
+				lv.valueIdx[lastv.ID] = addToSet(live)
 				lastv = nil
 			}
 		}
 
 		// Sanity check.
-		if !live.Eq(be.liveout) {
+		if live != liveout {
 			panic("wrong arg liveness map at block end")
 		}
 	}
@@ -218,8 +208,6 @@ func ArgLiveness(fn *ir.Func, f *ssa.Func, pp *objw.Progs) (blockIdx, valueIdx m
 	// Emit funcdata symbol, update indices to offsets in the symbol data.
 	lsym := lv.emit()
 	fn.LSym.Func().ArgLiveInfo = lsym
-
-	//lv.print()
 
 	p := pp.Prog(obj.AFUNCDATA)
 	p.From.SetConst(abi.FUNCDATA_ArgLiveInfo)
@@ -230,21 +218,25 @@ func ArgLiveness(fn *ir.Func, f *ssa.Func, pp *objw.Progs) (blockIdx, valueIdx m
 	return lv.blockIdx, lv.valueIdx
 }
 
-// valueEffect applies the effect of v to live, return whether it is changed.
-func (lv *argLiveness) valueEffect(v *ssa.Value, live bitvec.BitVec) bool {
+// valueEffect applies the effect of v to live, returning the new mask and whether it changed.
+func (lv *argLiveness) valueEffect(v *ssa.Value, live uint16) (uint16, bool) {
 	if v.Op != ssaop.OpStoreReg { // TODO: include other store instructions?
-		return false
+		return live, false
 	}
 	n, off := ssa.AutoVar(v)
 	if n.Class != ir.PPARAM {
-		return false
+		return live, false
 	}
-	i, ok := lv.idx[nameOff{n, off}]
-	if !ok || live.Get(i) {
-		return false
+	for i, a := range lv.args {
+		if a.n == n && a.off == off {
+			bit := uint16(1) << uint(i)
+			if live&bit != 0 {
+				return live, false
+			}
+			return live | bit, true
+		}
 	}
-	live.Set(i)
-	return true
+	return live, false
 }
 
 func mayFault(v *ssa.Value) bool {
@@ -261,74 +253,39 @@ func mayFault(v *ssa.Value) bool {
 	return true // conservatively assume all other ops could fault
 }
 
-func (lv *argLiveness) print() {
-	fmt.Println("argument liveness:", lv.f.Name)
-	live := bitvec.New(int32(len(lv.args)))
-	for _, b := range lv.f.Blocks {
-		be := &lv.be[b.ID]
-
-		fmt.Printf("%v: live in: ", b)
-		lv.printLivenessVec(be.livein)
-		if idx, ok := lv.blockIdx[b.ID]; ok {
-			fmt.Printf("   #%d", idx)
-		}
-		fmt.Println()
-
-		for _, v := range b.Values {
-			if lv.valueEffect(v, live) {
-				fmt.Printf("  %v: ", v)
-				lv.printLivenessVec(live)
-				if idx, ok := lv.valueIdx[v.ID]; ok {
-					fmt.Printf("   #%d", idx)
-				}
-				fmt.Println()
-			}
-		}
-
-		fmt.Printf("%v: live out: ", b)
-		lv.printLivenessVec(be.liveout)
-		fmt.Println()
-	}
-	fmt.Println("liveness maps data:", lv.fn.LSym.Func().ArgLiveInfo.P)
-}
-
-func (lv *argLiveness) printLivenessVec(bv bitvec.BitVec) {
-	for i, a := range lv.args {
-		if bv.Get(int32(i)) {
-			fmt.Printf("%v ", a)
-		}
-	}
-}
-
 func (lv *argLiveness) emit() *obj.LSym {
-	livenessMaps := lv.bvset.extractUnique()
+	nargs := int32(len(lv.args))
 
-	// stack offsets of register arg spill slots
-	argOffsets := make([]uint8, len(lv.args))
-	for i, a := range lv.args {
-		off := a.FrameOffset()
-		if off > 0xff {
-			panic("offset too large")
-		}
-		argOffsets[i] = uint8(off)
+	// Smallest offset that needs liveness info.
+	firstOff := lv.args[0].FrameOffset()
+	if firstOff > 0xff {
+		panic("offset too large")
 	}
 
-	idx2off := make([]int, len(livenessMaps))
+	var idx2offBuf [16]int
+	var idx2off []int
+	if len(lv.uniq) <= len(idx2offBuf) {
+		idx2off = idx2offBuf[:len(lv.uniq)]
+	} else {
+		idx2off = make([]int, len(lv.uniq))
+	}
 
 	lsym := base.Ctxt.Lookup(lv.fn.LSym.Name + ".argliveinfo")
 	lsym.Set(obj.AttrContentAddressable, true)
 	lsym.Align = 1
 
-	off := objw.Uint8(lsym, 0, argOffsets[0]) // smallest offset that needs liveness info.
-	for idx, live := range livenessMaps {
+	off := objw.Uint8(lsym, 0, uint8(firstOff))
+	var word [1]uint32
+	for idx, mask := range lv.uniq {
 		idx2off[idx] = off
-		off = objw.BitVec(lsym, off, live)
+		word[0] = uint32(mask)
+		off = objw.BitVec(lsym, off, bitvec.BitVec{N: nargs, B: word[:]})
 	}
 
 	// Update liveness indices to offsets.
-	for i, x := range lv.blockIdx {
-		if x != allLiveIdx {
-			lv.blockIdx[i] = idx2off[x]
+	for _, b := range lv.f.Blocks {
+		if x := lv.blockIdx[b.ID]; x != allLiveIdx {
+			lv.blockIdx[b.ID] = idx2off[x]
 		}
 	}
 	for i, x := range lv.valueIdx {
