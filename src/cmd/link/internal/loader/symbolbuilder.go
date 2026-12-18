@@ -37,6 +37,14 @@ func (l *Loader) MakeSymbolBuilder(name string) *SymbolBuilder {
 // the lookup tables and caches point to the new version, not the old
 // version.
 func (l *Loader) MakeSymbolUpdater(symIdx Sym) *SymbolBuilder {
+	sb := new(SymbolBuilder)
+	l.InitSymbolUpdater(symIdx, sb)
+	return sb
+}
+
+// InitSymbolUpdater initializes a caller-provided SymbolBuilder for symIdx
+// without heap-allocating the SymbolBuilder wrapper.
+func (l *Loader) InitSymbolUpdater(symIdx Sym, sb *SymbolBuilder) {
 	if symIdx == 0 {
 		panic("can't update the null symbol")
 	}
@@ -44,11 +52,9 @@ func (l *Loader) MakeSymbolUpdater(symIdx Sym) *SymbolBuilder {
 		// Create a clone with the same name/version/kind etc.
 		l.cloneToExternal(symIdx)
 	}
-
-	// Construct updater and return.
-	sb := &SymbolBuilder{l: l, symIdx: symIdx}
+	sb.l = l
+	sb.symIdx = symIdx
 	sb.extSymPayload = l.getPayload(symIdx)
-	return sb
 }
 
 // CreateSymForUpdate creates a symbol with given name and version,

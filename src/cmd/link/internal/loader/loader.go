@@ -21,8 +21,10 @@ import (
 	"log"
 	"math/bits"
 	"os"
+	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 var _ = fmt.Print
@@ -61,6 +63,12 @@ func (rel Reloc) Type() objabi.RelocType     { return objabi.RelocType(rel.Reloc
 func (rel Reloc) Weak() bool                 { return objabi.RelocType(rel.Reloc.Type())&objabi.R_WEAK != 0 }
 func (rel Reloc) SetType(t objabi.RelocType) { rel.Reloc.SetType(uint16(t)) }
 func (rel Reloc) Sym() Sym                   { return rel.l.resolve(rel.r, rel.Reloc.Sym()) }
+
+// FastSym resolves self-package and cross-package symbol references inline without a call.
+// It returns 0 when slow-path resolution (external, builtin, or invalid) is needed.
+func (rel Reloc) FastSym() Sym {
+	return rel.l.resolveFast(rel.r, rel.Reloc.Sym())
+}
 func (rel Reloc) SetSym(s Sym)               { rel.Reloc.SetSym(goobj.SymRef{PkgIdx: 0, SymIdx: uint32(s)}) }
 func (rel Reloc) IsMarker() bool             { return rel.Siz() == 0 }
 
@@ -83,10 +91,11 @@ type oReader struct {
 	pkgprefix    string
 	syms         []Sym    // Sym's global index, indexed by local index
 	pkg          []uint32 // indices of referenced package by PkgIdx (index into loader.objs array)
-	ndef         int      // cache goobj.Reader.NSym()
-	nhashed64def int      // cache goobj.Reader.NHashed64Def()
-	nhasheddef   int      // cache goobj.Reader.NHashedDef()
-	objidx       uint32   // index of this reader in the objs slice
+	ndef         int       // cache goobj.Reader.NSym()
+	nhashed64def int       // cache goobj.Reader.NHashed64Def()
+	nhasheddef   int       // cache goobj.Reader.NHashedDef()
+	objidx       uint32    // index of this reader in the objs slice
+	selfOffs     [5]uint32 // offsets into syms indexed by PkgIdx - PkgIdxSelf
 }
 
 // Total number of defined symbols (package symbols, hashed symbols, and
@@ -158,7 +167,14 @@ func MakeBitmap(n int) Bitmap {
 func growBitmap(reqLen int, b Bitmap) Bitmap {
 	curLen := b.Len()
 	if reqLen > curLen {
-		b = append(b, MakeBitmap(reqLen+1-curLen)...)
+		reqWords := (reqLen + 32) / 32
+		if reqWords <= cap(b) {
+			return b[:reqWords]
+		}
+		newCap := reqWords + max(reqWords/4, 256)
+		nb := make(Bitmap, reqWords, newCap)
+		copy(nb, b)
+		return nb
 	}
 	return b
 }
@@ -243,7 +259,8 @@ type Loader struct {
 	localentry    map[Sym]uint8       // stores Localentry symbol attribute
 	extname       map[Sym]string      // stores Extname symbol attribute
 	elfType       map[Sym]elf.SymType // stores elf type symbol property
-	elfSym        map[Sym]int32       // stores elf sym symbol property
+	elfSym        []int32             // stores elf sym symbol property (lazy)
+	loadingSyms   bool                // defer values/outer growth while LoadSyms is running
 	localElfSym   map[Sym]int32       // stores "local" elf sym symbol property
 	symPkg        map[Sym]string      // stores package for symbol, or library for shlib-derived syms
 	plt           map[Sym]int32       // stores dynimport for pe objects
@@ -330,7 +347,6 @@ func NewLoader(flags uint32, reporter *ErrorReporter) *Loader {
 		extname:              make(map[Sym]string),
 		attrReadOnly:         make(map[Sym]bool),
 		elfType:              make(map[Sym]elf.SymType),
-		elfSym:               make(map[Sym]int32),
 		localElfSym:          make(map[Sym]int32),
 		symPkg:               make(map[Sym]string),
 		plt:                  make(map[Sym]int32),
@@ -454,10 +470,10 @@ func (st *loadState) addSym(name string, ver int, r *oReader, li uint32, kind in
 	// Fix for issue #47185 -- given two dupok or BSS symbols with
 	// different sizes, favor symbol with larger size. See also
 	// issue #46653 and #72032.
-	oldsz := l.SymSize(oldi)
-	sz := int64(r.Sym(li).Siz())
+	sz := int64(osym.Siz())
 	oldr, oldli := l.toLocal(oldi)
 	oldsym := oldr.Sym(oldli)
+	oldsz := int64(oldsym.Siz())
 	if osym.Dupok() {
 		if oldsym.Dupok() {
 			// Two definitions that differ in weakness are expected to
@@ -564,8 +580,10 @@ func (l *Loader) newExtSym(name string, ver int) Sym {
 	if l.extStart == 0 {
 		l.extStart = i
 	}
-	l.growValues(int(i) + 1)
-	l.growOuter(int(i) + 1)
+	if !l.loadingSyms {
+		l.growValues(int(i) + 1)
+		l.growOuter(int(i) + 1)
+	}
 	l.growAttrBitmaps(int(i) + 1)
 	pi := l.newPayload(name, ver)
 	l.objSyms = append(l.objSyms, objSym{l.extReader.objidx, uint32(pi)})
@@ -622,8 +640,7 @@ func (l *Loader) LookupOrCreateCgoExport(name string, ver int) Sym {
 }
 
 func (l *Loader) IsExternal(i Sym) bool {
-	r, _ := l.toLocal(i)
-	return l.isExtReader(r)
+	return l.objSyms[i].objidx == extObj
 }
 
 func (l *Loader) isExtReader(r *oReader) bool {
@@ -679,12 +696,13 @@ func (ms *extSymPayload) Grow(siz int64) {
 	if int64(len(ms.data)) >= siz {
 		return
 	}
+	cl := len(ms.data)
+	need := int(siz) - cl
 	if cap(ms.data) < int(siz) {
-		cl := len(ms.data)
-		ms.data = append(ms.data, make([]byte, int(siz)+1-cl)...)
-		ms.data = ms.data[0:cl]
+		ms.data = slices.Grow(ms.data, need+1)
 	}
 	ms.data = ms.data[:siz]
+	clear(ms.data[cl:])
 }
 
 // Convert a local index to a global index.
@@ -697,10 +715,30 @@ func (l *Loader) toLocal(i Sym) (*oReader, uint32) {
 	return l.objs[l.objSyms[i].objidx], l.objSyms[i].s
 }
 
+// resolveFast resolves self-package and cross-package references inline.
+// It returns 0 when slow-path resolution is needed.
+func (l *Loader) resolveFast(r *oReader, s goobj.SymRef) Sym {
+	p := s.PkgIdx
+	if idx := p - goobj.PkgIdxSelf; idx <= 4 && idx != goobj.PkgIdxBuiltin-goobj.PkgIdxSelf {
+		return r.syms[s.SymIdx+r.selfOffs[idx]]
+	}
+	if p-1 < goobj.PkgIdxSelf-1 {
+		return l.objs[r.pkg[p]].syms[s.SymIdx]
+	}
+	return 0
+}
+
 // Resolve a local symbol reference. Return global index.
 func (l *Loader) resolve(r *oReader, s goobj.SymRef) Sym {
-	var rr *oReader
-	switch p := s.PkgIdx; p {
+	if sym := l.resolveFast(r, s); sym != 0 {
+		return sym
+	}
+	return l.resolveSlow(r, s)
+}
+
+//go:noinline
+func (l *Loader) resolveSlow(r *oReader, s goobj.SymRef) Sym {
+	switch s.PkgIdx {
 	case goobj.PkgIdxInvalid:
 		// {0, X} with non-zero X is never a valid sym reference from a Go object.
 		// We steal this space for symbol references from external objects.
@@ -712,27 +750,15 @@ func (l *Loader) resolve(r *oReader, s goobj.SymRef) Sym {
 			panic("bad sym ref")
 		}
 		return 0
-	case goobj.PkgIdxHashed64:
-		i := int(s.SymIdx) + r.ndef
-		return r.syms[i]
-	case goobj.PkgIdxHashed:
-		i := int(s.SymIdx) + r.ndef + r.nhashed64def
-		return r.syms[i]
-	case goobj.PkgIdxNone:
-		i := int(s.SymIdx) + r.ndef + r.nhashed64def + r.nhasheddef
-		return r.syms[i]
 	case goobj.PkgIdxBuiltin:
 		if bi := l.builtinSyms[s.SymIdx]; bi != 0 {
 			return bi
 		}
 		l.reportMissingBuiltin(int(s.SymIdx), r.unit.Lib.Pkg)
 		return 0
-	case goobj.PkgIdxSelf:
-		rr = r
 	default:
-		rr = l.objs[r.pkg[p]]
+		return l.objs[r.pkg[s.PkgIdx]].syms[s.SymIdx]
 	}
-	return l.toGlobal(rr, s.SymIdx)
 }
 
 // reportMissingBuiltin issues an error in the case where we have a
@@ -770,15 +796,19 @@ func (l *Loader) Lookup(name string, ver int) Sym {
 
 // Check that duplicate symbols have same contents.
 func (l *Loader) checkdup(name string, r *oReader, li uint32, dup Sym) {
-	p := r.Data(li)
 	rdup, ldup := l.toLocal(dup)
+	l.checkdupObj(name, r, li, rdup, ldup)
+}
+
+func (l *Loader) checkdupObj(name string, r *oReader, li uint32, rdup *oReader, ldup uint32) {
+	p := r.Data(li)
 	pdup := rdup.Data(ldup)
 	reason := "same length but different contents"
 	if len(p) != len(pdup) {
 		reason = fmt.Sprintf("new length %d != old length %d", len(p), len(pdup))
 	} else if bytes.Equal(p, pdup) {
 		// For BSS symbols, we need to check size as well, see issue 46653.
-		szdup := l.SymSize(dup)
+		szdup := int64(rdup.Sym(ldup).Siz())
 		sz := int64(r.Sym(li).Siz())
 		if szdup == sz {
 			return
@@ -820,25 +850,25 @@ func (l *Loader) NReachableSym() int {
 
 // Returns the name of the i-th symbol.
 func (l *Loader) SymName(i Sym) string {
-	if l.IsExternal(i) {
-		pp := l.getPayload(i)
-		return pp.name
+	os := l.objSyms[i]
+	if os.objidx == extObj {
+		return l.payloads[os.s].name
 	}
-	r, li := l.toLocal(i)
+	r := l.objs[os.objidx]
 	if r == nil {
 		return "?"
 	}
-	return r.Sym(li).Name(r.Reader)
+	return r.Sym(os.s).Name(r.Reader)
 }
 
 // Returns the version of the i-th symbol.
 func (l *Loader) SymVersion(i Sym) int {
-	if l.IsExternal(i) {
-		pp := l.getPayload(i)
-		return pp.ver
+	os := l.objSyms[i]
+	if os.objidx == extObj {
+		return l.payloads[os.s].ver
 	}
-	r, li := l.toLocal(i)
-	return abiToVer(r.Sym(li).ABI(), r.version)
+	r := l.objs[os.objidx]
+	return abiToVer(r.Sym(os.s).ABI(), r.version)
 }
 
 func (l *Loader) IsContentHashed(i Sym) bool {
@@ -870,44 +900,87 @@ func (l *Loader) IsFromAssembly(i Sym) bool {
 
 // Returns the type of the i-th symbol.
 func (l *Loader) SymType(i Sym) sym.SymKind {
-	if l.IsExternal(i) {
-		pp := l.getPayload(i)
-		if pp != nil {
+	os := l.objSyms[i]
+	if os.objidx == extObj {
+		if pp := l.payloads[os.s]; pp != nil {
 			return pp.kind
 		}
 		return 0
 	}
-	r, li := l.toLocal(i)
-	return sym.AbiSymKindToSymKind[objabi.SymKind(r.Sym(li).Type())]
+	r := l.objs[os.objidx]
+	return sym.AbiSymKindToSymKind[objabi.SymKind(r.Sym(os.s).Type())]
 }
 
 // Returns the attributes of the i-th symbol.
 func (l *Loader) SymAttr(i Sym) uint8 {
-	if l.IsExternal(i) {
+	os := l.objSyms[i]
+	if os.objidx == extObj {
 		// TODO: do something? External symbols have different representation of attributes.
 		// For now, ReflectMethod, NoSplit, GoType, and Typelink are used and they cannot be
 		// set by external symbol.
 		return 0
 	}
-	r, li := l.toLocal(i)
-	return r.Sym(li).Flag()
+	r := l.objs[os.objidx]
+	return r.Sym(os.s).Flag()
 }
 
 // Returns the size of the i-th symbol.
 func (l *Loader) SymSize(i Sym) int64 {
-	if l.IsExternal(i) {
-		pp := l.getPayload(i)
-		return pp.size
+	os := l.objSyms[i]
+	if os.objidx == extObj {
+		return l.payloads[os.s].size
 	}
-	r, li := l.toLocal(i)
-	return int64(r.Sym(li).Siz())
+	r := l.objs[os.objidx]
+	return int64(r.Sym(os.s).Siz())
 }
 
 // AttrReachable returns true for symbols that are transitively
 // referenced from the entry points. Unreachable symbols are not
 // written to the output.
 func (l *Loader) AttrReachable(i Sym) bool {
-	return l.attrReachable.Has(i)
+	return l.attrReachable[i>>5]&(1<<(i&31)) != 0
+}
+
+// AttrReachableAtomic is a concurrency-safe variant of AttrReachable.
+func (l *Loader) AttrReachableAtomic(i Sym) bool {
+	return atomic.LoadUint32(&l.attrReachable[i>>5])&(1<<(i&31)) != 0
+}
+
+// TryMarkReachable atomically marks symbol i reachable and reports whether it
+// transitioned from unreachable to reachable.
+func (l *Loader) TryMarkReachable(i Sym) bool {
+	word := &l.attrReachable[i>>5]
+	mask := uint32(1) << (i & 31)
+	if atomic.LoadUint32(word)&mask != 0 {
+		return false
+	}
+	return atomic.OrUint32(word, mask)&mask == 0
+}
+
+// AttrUsedInIfaceAtomic is a concurrency-safe variant of AttrUsedInIface.
+func (l *Loader) AttrUsedInIfaceAtomic(i Sym) bool {
+	return atomic.LoadUint32(&l.attrUsedInIface[i>>5])&(1<<(i&31)) != 0
+}
+
+// TryMarkUsedInIface atomically marks symbol i as UsedInIface and reports
+// whether it transitioned from unset to set.
+func (l *Loader) TryMarkUsedInIface(i Sym) bool {
+	word := &l.attrUsedInIface[i>>5]
+	mask := uint32(1) << (i & 31)
+	if atomic.LoadUint32(word)&mask != 0 {
+		return false
+	}
+	return atomic.OrUint32(word, mask)&mask == 0
+}
+
+// TryMarkLocal atomically marks symbol i as local.
+func (l *Loader) TryMarkLocal(i Sym) {
+	word := &l.attrLocal[i>>5]
+	mask := uint32(1) << (i & 31)
+	if atomic.LoadUint32(word)&mask != 0 {
+		return
+	}
+	atomic.OrUint32(word, mask)
 }
 
 // SetAttrReachable sets the reachability property for a symbol (see
@@ -1310,7 +1383,14 @@ func (l *Loader) SetIsDeferReturnTramp(i Sym, v bool) {
 func (l *Loader) growValues(reqLen int) {
 	curLen := len(l.values)
 	if reqLen > curLen {
-		l.values = append(l.values, make([]int64, reqLen+1-curLen)...)
+		if reqLen <= cap(l.values) {
+			l.values = l.values[:reqLen]
+			return
+		}
+		newCap := reqLen + max(reqLen/4, 1024)
+		nv := make([]int64, reqLen, newCap)
+		copy(nv, l.values)
+		l.values = nv
 	}
 }
 
@@ -1331,15 +1411,15 @@ func (l *Loader) AddToSymValue(i Sym, val int64) {
 
 // Returns the symbol content of the i-th symbol. i is global index.
 func (l *Loader) Data(i Sym) []byte {
-	if l.IsExternal(i) {
-		pp := l.getPayload(i)
-		if pp != nil {
+	os := l.objSyms[i]
+	if os.objidx == extObj {
+		if pp := l.payloads[os.s]; pp != nil {
 			return pp.data
 		}
 		return nil
 	}
-	r, li := l.toLocal(i)
-	return r.Data(li)
+	r := l.objs[os.objidx]
+	return r.Data(os.s)
 }
 
 // Returns the symbol content of the i-th symbol as a string. i is global index.
@@ -1526,6 +1606,9 @@ func (l *Loader) SetSymElfType(i Sym, et elf.SymType) {
 // SymElfSym returns the ELF symbol index for a given loader
 // symbol, assigned during ELF symtab generation.
 func (l *Loader) SymElfSym(i Sym) int32 {
+	if int(i) >= len(l.elfSym) {
+		return 0
+	}
 	return l.elfSym[i]
 }
 
@@ -1534,11 +1617,21 @@ func (l *Loader) SetSymElfSym(i Sym, es int32) {
 	if i == 0 {
 		panic("bad sym index")
 	}
-	if es == 0 {
-		delete(l.elfSym, i)
-	} else {
-		l.elfSym[i] = es
+	if int(i) >= len(l.elfSym) {
+		if es == 0 {
+			return
+		}
+		need := max(l.NSym(), int(i)+1)
+		if need <= cap(l.elfSym) {
+			l.elfSym = l.elfSym[:need]
+		} else {
+			newCap := need + max(need/8, 256)
+			ns := make([]int32, need, newCap)
+			copy(ns, l.elfSym)
+			l.elfSym = ns
+		}
 	}
+	l.elfSym[i] = es
 }
 
 // SymLocalElfSym returns the "local" ELF symbol index for a given loader
@@ -1859,7 +1952,14 @@ func (l *Loader) SubSym(i Sym) Sym {
 func (l *Loader) growOuter(reqLen int) {
 	curLen := len(l.outer)
 	if reqLen > curLen {
-		l.outer = append(l.outer, make([]Sym, reqLen-curLen)...)
+		if reqLen <= cap(l.outer) {
+			l.outer = l.outer[:reqLen]
+			return
+		}
+		newCap := reqLen + max(reqLen/4, 1024)
+		no := make([]Sym, reqLen, newCap)
+		copy(no, l.outer)
+		l.outer = no
 	}
 }
 
@@ -1976,19 +2076,81 @@ func (relocs *Relocs) Count() int { return len(relocs.rs) }
 
 // At returns the j-th reloc for a global symbol.
 func (relocs *Relocs) At(j int) Reloc {
-	if relocs.l.isExtReader(relocs.r) {
-		return Reloc{&relocs.rs[j], relocs.r, relocs.l}
-	}
 	return Reloc{&relocs.rs[j], relocs.r, relocs.l}
+}
+
+//go:noinline
+func panicInvalidSym(i Sym) {
+	panic(fmt.Sprintf("trying to get oreader for invalid sym %d\n\n", i))
 }
 
 // Relocs returns a Relocs object for the given global sym.
 func (l *Loader) Relocs(i Sym) Relocs {
-	r, li := l.toLocal(i)
-	if r == nil {
-		panic(fmt.Sprintf("trying to get oreader for invalid sym %d\n\n", i))
+	os := l.objSyms[i]
+	if os.objidx == extObj {
+		return Relocs{rs: l.payloads[os.s].relocs, li: os.s, r: l.extReader, l: l}
 	}
-	return l.relocs(r, li)
+	r := l.objs[os.objidx]
+	if r == nil {
+		panicInvalidSym(i)
+	}
+	return Relocs{rs: r.Relocs(os.s), li: os.s, r: r, l: l}
+}
+
+// SymtabClassify returns the symbol metadata needed by symtab's classification loop
+// in a single objSyms/oReader/osym lookup instead of 5-6 separate Loader calls.
+func (l *Loader) SymtabClassify(i Sym, isNotExternal, isInternal bool) (notInSymtab bool, st sym.SymKind, name string, isItab bool) {
+	os := l.objSyms[i]
+	if os.objidx == extObj {
+		pp := l.payloads[os.s]
+		var ver int
+		if pp != nil {
+			ver = pp.ver
+			st = pp.kind
+		}
+		if (isNotExternal && ver >= sym.SymVerStatic && !l.IsFromAssembly(i) && l.SymPkg(i) != "") ||
+			(isInternal && st == sym.SCOVERAGE_COUNTER) {
+			notInSymtab = true
+		}
+		if !l.AttrReachable(i) || l.AttrSpecial(i) {
+			return notInSymtab, 0, "", false
+		}
+		if st == sym.SNOPTRBSS || st == sym.SRODATA || st == sym.SGOFUNC {
+			if pp != nil {
+				name = pp.name
+			}
+		}
+		return notInSymtab, st, name, false
+	}
+	r := l.objs[os.objidx]
+	osym := r.Sym(os.s)
+	st = sym.AbiSymKindToSymKind[objabi.SymKind(osym.Type())]
+	if isNotExternal && abiToVer(osym.ABI(), r.version) >= sym.SymVerStatic && !r.FromAssembly() {
+		var pkg string
+		if len(l.symPkg) > 0 {
+			if f, ok := l.symPkg[i]; ok {
+				pkg = f
+			} else {
+				pkg = r.unit.Lib.Pkg
+			}
+		} else {
+			pkg = r.unit.Lib.Pkg
+		}
+		if pkg != "" {
+			notInSymtab = true
+		}
+	}
+	if !notInSymtab && isInternal && st == sym.SCOVERAGE_COUNTER {
+		notInSymtab = true
+	}
+	if !l.AttrReachable(i) || l.AttrSpecial(i) {
+		return notInSymtab, 0, "", false
+	}
+	if st == sym.SNOPTRBSS || st == sym.SRODATA || st == sym.SGOFUNC {
+		name = osym.Name(r.Reader)
+		isItab = osym.IsItab()
+	}
+	return notInSymtab, st, name, isItab
 }
 
 // relocs returns a Relocs object given a local sym index and reader.
@@ -2193,6 +2355,186 @@ func (l *Loader) FuncInfo(i Sym) FuncInfo {
 	return FuncInfo{}
 }
 
+// FuncInfoAndPcsp returns both FuncInfo and Pcsp aux symbol in a single aux scan.
+func (l *Loader) FuncInfoAndPcsp(i Sym) (FuncInfo, Sym) {
+	r, auxs := l.auxs(i)
+	var fi FuncInfo
+	var pcsp Sym
+	for j := range auxs {
+		a := &auxs[j]
+		switch a.Type() {
+		case goobj.AuxFuncInfo:
+			b := r.Data(a.Sym().SymIdx)
+			fi = FuncInfo{l, r, b, goobj.FuncInfoLengths{}}
+		case goobj.AuxPcsp:
+			pcsp = l.resolve(r, a.Sym())
+		}
+	}
+	return fi, pcsp
+}
+
+// FuncAuxCounts returns FuncInfo, number of AuxPcdata, and number of AuxFuncdata in a single aux scan.
+func (l *Loader) FuncAuxCounts(i Sym) (fi FuncInfo, numPcdata, numFuncdata int) {
+	r, auxs := l.auxs(i)
+	for j := range auxs {
+		a := &auxs[j]
+		switch a.Type() {
+		case goobj.AuxFuncInfo:
+			b := r.Data(a.Sym().SymIdx)
+			fi = FuncInfo{l, r, b, goobj.FuncInfoLengths{}}
+		case goobj.AuxPcdata:
+			numPcdata++
+		case goobj.AuxFuncdata:
+			numFuncdata++
+		}
+	}
+	return fi, numPcdata, numFuncdata
+}
+
+// FuncInfoAndPcdataAuxs returns FuncInfo and all per-PC aux syms in a single aux scan.
+func (l *Loader) FuncInfoAndPcdataAuxs(i Sym, tmp []Sym) (fi FuncInfo, pcsp, pcfile, pcline, pcinline Sym, pcdata []Sym) {
+	pcdata = tmp[:0]
+	r, auxs := l.auxs(i)
+	for j := range auxs {
+		a := &auxs[j]
+		switch a.Type() {
+		case goobj.AuxFuncInfo:
+			b := r.Data(a.Sym().SymIdx)
+			fi = FuncInfo{l, r, b, goobj.FuncInfoLengths{}}
+		case goobj.AuxPcsp:
+			pcsp = l.resolve(r, a.Sym())
+		case goobj.AuxPcline:
+			pcline = l.resolve(r, a.Sym())
+		case goobj.AuxPcfile:
+			pcfile = l.resolve(r, a.Sym())
+		case goobj.AuxPcinline:
+			pcinline = l.resolve(r, a.Sym())
+		case goobj.AuxPcdata:
+			pcdata = append(pcdata, l.resolve(r, a.Sym()))
+		}
+	}
+	return
+}
+
+// FuncInfoAndFuncdata returns FuncInfo and all AuxFuncdata syms in a single aux scan.
+func (l *Loader) FuncInfoAndFuncdata(i Sym, tmp []Sym) (fi FuncInfo, fd []Sym) {
+	fd = tmp[:0]
+	r, auxs := l.auxs(i)
+	for j := range auxs {
+		a := &auxs[j]
+		switch a.Type() {
+		case goobj.AuxFuncInfo:
+			b := r.Data(a.Sym().SymIdx)
+			fi = FuncInfo{l, r, b, goobj.FuncInfoLengths{}}
+		case goobj.AuxFuncdata:
+			fd = append(fd, l.resolve(r, a.Sym()))
+		}
+	}
+	return fi, fd
+}
+
+// FuncAllAuxs returns FuncInfo, per-PC aux syms, and funcdata syms in a single aux scan.
+func (l *Loader) FuncAllAuxs(i Sym, tmpPc, tmpFd []Sym) (fi FuncInfo, pcsp, pcfile, pcline, pcinline Sym, pcdata, fd []Sym) {
+	pcdata = tmpPc[:0]
+	fd = tmpFd[:0]
+	r, auxs := l.auxs(i)
+	for j := range auxs {
+		a := &auxs[j]
+		switch a.Type() {
+		case goobj.AuxFuncInfo:
+			b := r.Data(a.Sym().SymIdx)
+			fi = FuncInfo{l, r, b, goobj.FuncInfoLengths{}}
+		case goobj.AuxPcsp:
+			ref := a.Sym()
+			if pcsp = l.resolveFast(r, ref); pcsp == 0 {
+				pcsp = l.resolveSlow(r, ref)
+			}
+		case goobj.AuxPcline:
+			ref := a.Sym()
+			if pcline = l.resolveFast(r, ref); pcline == 0 {
+				pcline = l.resolveSlow(r, ref)
+			}
+		case goobj.AuxPcfile:
+			ref := a.Sym()
+			if pcfile = l.resolveFast(r, ref); pcfile == 0 {
+				pcfile = l.resolveSlow(r, ref)
+			}
+		case goobj.AuxPcinline:
+			ref := a.Sym()
+			if pcinline = l.resolveFast(r, ref); pcinline == 0 {
+				pcinline = l.resolveSlow(r, ref)
+			}
+		case goobj.AuxPcdata:
+			ref := a.Sym()
+			sym := l.resolveFast(r, ref)
+			if sym == 0 {
+				sym = l.resolveSlow(r, ref)
+			}
+			pcdata = append(pcdata, sym)
+		case goobj.AuxFuncdata:
+			ref := a.Sym()
+			sym := l.resolveFast(r, ref)
+			if sym == 0 {
+				sym = l.resolveSlow(r, ref)
+			}
+			fd = append(fd, sym)
+		}
+	}
+	return
+}
+
+// DeadcodeSymInfo returns symbol flag, flag2, isExternal, relocs, and non-AuxGotype aux syms
+// in a single objSyms/oReader lookup for deadcode flood.
+func (l *Loader) DeadcodeSymInfo(i Sym, auxTmp []Sym) (flag, flag2 uint8, isExt bool, relocs Relocs, auxSyms []Sym) {
+	auxSyms = auxTmp[:0]
+	os := l.objSyms[i]
+	if os.objidx == extObj {
+		pp := l.payloads[os.s]
+		return 0, 0, true, Relocs{rs: pp.relocs, li: os.s, r: l.extReader, l: l}, auxSyms
+	}
+	r := l.objs[os.objidx]
+	if r == nil {
+		panicInvalidSym(i)
+	}
+	osym := r.Sym(os.s)
+	auxs := r.Auxs(os.s)
+	for j := range auxs {
+		a := &auxs[j]
+		if a.Type() != goobj.AuxGotype {
+			ref := a.Sym()
+			sym := l.resolveFast(r, ref)
+			if sym == 0 {
+				sym = l.resolveSlow(r, ref)
+			}
+			auxSyms = append(auxSyms, sym)
+		}
+	}
+	return osym.Flag(), osym.Flag2(), false, Relocs{rs: r.Relocs(os.s), li: os.s, r: r, l: l}, auxSyms
+}
+
+// VarGoTypeAndDwarfAux returns both AuxGotype and AuxDwarfInfo (SDWARFVAR) in a single aux scan.
+func (l *Loader) VarGoTypeAndDwarfAux(i Sym) (gotype Sym, varDIE Sym) {
+	r, auxs := l.auxs(i)
+	for j := range auxs {
+		a := &auxs[j]
+		switch a.Type() {
+		case goobj.AuxGotype:
+			if gotype == 0 {
+				gotype = l.resolve(r, a.Sym())
+			}
+		case goobj.AuxDwarfInfo:
+			if varDIE == 0 {
+				varDIE = l.resolve(r, a.Sym())
+			}
+		}
+	}
+	if varDIE != 0 && l.SymType(varDIE) != sym.SDWARFVAR {
+		fmt.Println(l.SymName(i), l.SymType(i), l.SymType(varDIE), sym.SDWARFVAR)
+		panic("aux dwarf info sym with wrong type")
+	}
+	return gotype, varDIE
+}
+
 // Preload a package: adds autolib.
 // Does not add defined package or non-packaged symbols to the symbol table.
 // These are done in LoadSyms.
@@ -2224,6 +2566,12 @@ func (l *Loader) Preload(localSymVersion int, f *bio.Reader, lib *sym.Library, u
 		nhasheddef:   nhasheddef,
 		nhashed64def: nhashed64def,
 		objidx:       uint32(len(l.objs)),
+		selfOffs: [5]uint32{
+			goobj.PkgIdxSelf - goobj.PkgIdxSelf:     0,
+			goobj.PkgIdxHashed - goobj.PkgIdxSelf:   uint32(ndef + nhashed64def),
+			goobj.PkgIdxHashed64 - goobj.PkgIdxSelf: uint32(ndef),
+			goobj.PkgIdxNone - goobj.PkgIdxSelf:     uint32(ndef + nhashed64def + nhasheddef),
+		},
 	}
 
 	if r.Unlinkable() {
@@ -2333,6 +2681,7 @@ func (st *loadState) preloadSyms(r *oReader, kind int) {
 // Add syms, hashed (content-addressable) symbols, non-package symbols, and
 // references to external symbols (which are always named).
 func (l *Loader) LoadSyms(arch *sys.Arch) {
+	l.loadingSyms = true
 	// Allocate space for symbols, making a guess as to how much space we need.
 	// This function was determined empirically by looking at the cmd/compile on
 	// Darwin, and picking factors for hashed and hashed64 syms.
@@ -2371,8 +2720,10 @@ func (l *Loader) LoadSyms(arch *sys.Arch) {
 		pp := l.cloneToExternal(sf.sym)
 		pp.size = int64(sf.size)
 	}
-	l.values = make([]int64, l.NSym(), l.NSym()+1000) // +1000 make some room for external symbols
-	l.outer = make([]Sym, l.NSym(), l.NSym()+1000)
+	l.loadingSyms = false
+	capSyms := l.NSym() + max(l.NSym()/6, 4096)
+	l.values = make([]int64, l.NSym(), capSyms)
+	l.outer = make([]Sym, l.NSym(), capSyms)
 }
 
 func loadObjRefs(l *Loader, r *oReader, arch *sys.Arch) {
@@ -2781,17 +3132,32 @@ func (l *Loader) RelocVariant(s Sym, ri int) sym.RelocVariant {
 // is -1, then all undefs are returned.
 func (l *Loader) UndefinedRelocTargets(limit int) ([]Sym, []Sym) {
 	result, fromr := []Sym{}, []Sym{}
+	// Only external symbols (objidx == extObj) can have SymType == sym.SXREF;
+	// Go object symbols use sym.AbiSymKindToSymKind which never yields SXREF.
+	hasUndef := false
+	for _, pp := range l.payloads {
+		if pp != nil && pp.kind == sym.SXREF && pp.name != ".got" {
+			hasUndef = true
+			break
+		}
+	}
+	if !hasUndef {
+		return result, fromr
+	}
 outerloop:
 	for si := Sym(1); si < Sym(len(l.objSyms)); si++ {
 		relocs := l.Relocs(si)
 		for ri := 0; ri < relocs.Count(); ri++ {
 			r := relocs.At(ri)
 			rs := r.Sym()
-			if rs != 0 && l.SymType(rs) == sym.SXREF && l.SymName(rs) != ".got" {
-				result = append(result, rs)
-				fromr = append(fromr, si)
-				if limit != -1 && len(result) >= limit {
-					break outerloop
+			if rs != 0 && l.objSyms[rs].objidx == extObj {
+				pp := l.payloads[l.objSyms[rs].s]
+				if pp != nil && pp.kind == sym.SXREF && pp.name != ".got" {
+					result = append(result, rs)
+					fromr = append(fromr, si)
+					if limit != -1 && len(result) >= limit {
+						break outerloop
+					}
 				}
 			}
 		}
