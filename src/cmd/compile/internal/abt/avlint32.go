@@ -33,6 +33,60 @@ type node32[D comparable] struct {
 	height_     int8
 }
 
+// Arena allocates node32 values in contiguous chunks that can be
+// reset and reused once all trees backed by the arena are discarded.
+type Arena[D comparable] struct {
+	cur  []node32[D]
+	used [][]node32[D]
+	free [][]node32[D]
+}
+
+func (a *Arena[D]) alloc() *node32[D] {
+	if len(a.cur) == 0 {
+		if n := len(a.free); n > 0 {
+			a.cur = a.free[n-1]
+			a.free = a.free[:n-1]
+		} else {
+			a.cur = make([]node32[D], 256)
+		}
+		a.used = append(a.used, a.cur)
+	}
+	n := &a.cur[0]
+	a.cur = a.cur[1:]
+	return n
+}
+
+func (a *Arena[D]) makeNode(key int32) *node32[D] {
+	if a == nil {
+		return &node32[D]{key: key, height_: LEAF_HEIGHT}
+	}
+	n := a.alloc()
+	n.key = key
+	n.height_ = LEAF_HEIGHT
+	return n
+}
+
+func (a *Arena[D]) copyNode(t *node32[D]) *node32[D] {
+	if a == nil {
+		u := *t
+		return &u
+	}
+	n := a.alloc()
+	*n = *t
+	return n
+}
+
+func (a *Arena[D]) Reset() {
+	for _, ch := range a.used {
+		clear(ch)
+		if len(a.free) < 16 {
+			a.free = append(a.free, ch)
+		}
+	}
+	a.used = a.used[:0]
+	a.cur = nil
+}
+
 func makeNode[D comparable](key int32) *node32[D] {
 	return &node32[D]{key: key, height_: LEAF_HEIGHT}
 }
@@ -92,6 +146,10 @@ func (t *T[D]) Find(x int32) D {
 // with x is returned, and is the zero value of D if x was not previously a
 // key in the tree.
 func (t *T[D]) Insert(x int32, data D) D {
+	return t.InsertWith(nil, x, data)
+}
+
+func (t *T[D]) InsertWith(a *Arena[D], x int32, data D) D {
 	if x == NOT_KEY32 {
 		panic("Cannot use sentinel value -0x80000000 as key")
 	}
@@ -99,10 +157,10 @@ func (t *T[D]) Insert(x int32, data D) D {
 	var newroot *node32[D]
 	var o *node32[D]
 	if n == nil {
-		n = makeNode[D](x)
+		n = a.makeNode(x)
 		newroot = n
 	} else {
-		newroot, n, o = n.aInsert(x)
+		newroot, n, o = n.aInsert(a, x)
 	}
 	var r D
 	if o != nil {
@@ -121,11 +179,15 @@ func (t *T[D]) Copy() *T[D] {
 }
 
 func (t *T[D]) Delete(x int32) (r D) {
+	return t.DeleteWith(nil, x)
+}
+
+func (t *T[D]) DeleteWith(a *Arena[D], x int32) (r D) {
 	n := t.root
 	if n == nil {
 		return
 	}
-	d, s := n.aDelete(x)
+	d, s := n.aDelete(a, x)
 	if d == nil {
 		return
 	}
@@ -139,7 +201,7 @@ func (t *T[D]) DeleteMin() (k int32, r D) {
 	if n == nil {
 		return NOT_KEY32, r
 	}
-	d, s := n.aDeleteMin()
+	d, s := n.aDeleteMin(nil)
 	if d == nil {
 		return NOT_KEY32, r
 	}
@@ -153,7 +215,7 @@ func (t *T[D]) DeleteMax() (k int32, r D) {
 	if n == nil {
 		return NOT_KEY32, r
 	}
-	d, s := n.aDeleteMax()
+	d, s := n.aDeleteMax(nil)
 	if d == nil {
 		return NOT_KEY32, r
 	}
@@ -400,8 +462,14 @@ func (t *node32[D]) equiv(u *node32[D], eqv func(x, y D) bool) bool {
 	return it.done() == iu.done()
 }
 
+// An AVL tree of height 32 holds at least F(34)-1 = 5,702,886 nodes,
+// so a fixed 32-element inline stack avoids heap allocation in virtually all cases.
+const iterStackSize = 32
+
 type iterator[D comparable] struct {
-	parents []*node32[D]
+	sp       int
+	buf      [iterStackSize]*node32[D]
+	overflow []*node32[D]
 }
 
 type Iterator[D comparable] struct {
@@ -417,49 +485,76 @@ func (it *Iterator[D]) Next() (k int32, d D) {
 }
 
 func (it *Iterator[D]) Done() bool {
-	return len(it.it.parents) == 0
+	return it.it.sp == 0
 }
 
 func (t *node32[D]) iterator() iterator[D] {
+	var it iterator[D]
 	if t == nil {
-		return iterator[D]{}
+		return it
 	}
-	it := iterator[D]{parents: make([]*node32[D], 0, int(t.height()))}
+	if h := int(t.height()); h > iterStackSize {
+		it.overflow = make([]*node32[D], 0, h)
+	}
 	it.leftmost(t)
 	return it
 }
 
 func (it *iterator[D]) leftmost(t *node32[D]) {
+	if it.overflow != nil {
+		for t != nil {
+			it.overflow = append(it.overflow, t)
+			it.sp++
+			t = t.left
+		}
+		return
+	}
 	for t != nil {
-		it.parents = append(it.parents, t)
+		it.buf[it.sp] = t
+		it.sp++
 		t = t.left
 	}
 }
 
 func (it *iterator[D]) done() bool {
-	return len(it.parents) == 0
+	return it.sp == 0
 }
 
 func (it *iterator[D]) next() *node32[D] {
-	l := len(it.parents)
+	l := it.sp
 	if l == 0 {
 		return nil
 	}
-	x := it.parents[l-1] // return value
+	if it.overflow != nil {
+		x := it.overflow[l-1]
+		if x.right != nil {
+			it.leftmost(x.right)
+			return x
+		}
+		l--
+		it.overflow = it.overflow[:l]
+		y := x
+		for l > 0 && y == it.overflow[l-1].right {
+			y = it.overflow[l-1]
+			l--
+			it.overflow = it.overflow[:l]
+		}
+		it.sp = l
+		return x
+	}
+	x := it.buf[l-1] // return value
 	if x.right != nil {
 		it.leftmost(x.right)
 		return x
 	}
 	// discard visited top of parents
 	l--
-	it.parents = it.parents[:l]
 	y := x // y is known visited/returned
-	for l > 0 && y == it.parents[l-1].right {
-		y = it.parents[l-1]
+	for l > 0 && y == it.buf[l-1].right {
+		y = it.buf[l-1]
 		l--
-		it.parents = it.parents[:l]
 	}
-
+	it.sp = l
 	return x
 }
 
@@ -582,19 +677,18 @@ func (t *node32[D]) lub(key int32, allow_eq bool) *node32[D] {
 	return best
 }
 
-func (t *node32[D]) aInsert(x int32) (newroot, newnode, oldnode *node32[D]) {
+func (t *node32[D]) aInsert(a *Arena[D], x int32) (newroot, newnode, oldnode *node32[D]) {
 	// oldnode default of nil is good, others should be assigned.
 	if x == t.key {
 		oldnode = t
-		newt := *t
-		newnode = &newt
+		newnode = a.copyNode(t)
 		newroot = newnode
 		return
 	}
 	if x < t.key {
 		if t.left == nil {
-			t = t.copy()
-			n := makeNode[D](x)
+			t = a.copyNode(t)
+			n := a.makeNode(x)
 			t.left = n
 			newnode = n
 			newroot = t
@@ -602,19 +696,19 @@ func (t *node32[D]) aInsert(x int32) (newroot, newnode, oldnode *node32[D]) {
 			return
 		}
 		var new_l *node32[D]
-		new_l, newnode, oldnode = t.left.aInsert(x)
-		t = t.copy()
+		new_l, newnode, oldnode = t.left.aInsert(a, x)
+		t = a.copyNode(t)
 		t.left = new_l
 		if new_l.height() > 1+t.right.height() {
-			newroot = t.aLeftIsHigh(newnode)
+			newroot = t.aLeftIsHigh(a, newnode)
 		} else {
 			t.height_ = 1 + max(t.left.height(), t.right.height())
 			newroot = t
 		}
 	} else { // x > t.key
 		if t.right == nil {
-			t = t.copy()
-			n := makeNode[D](x)
+			t = a.copyNode(t)
+			n := a.makeNode(x)
 			t.right = n
 			newnode = n
 			newroot = t
@@ -622,11 +716,11 @@ func (t *node32[D]) aInsert(x int32) (newroot, newnode, oldnode *node32[D]) {
 			return
 		}
 		var new_r *node32[D]
-		new_r, newnode, oldnode = t.right.aInsert(x)
-		t = t.copy()
+		new_r, newnode, oldnode = t.right.aInsert(a, x)
+		t = a.copyNode(t)
 		t.right = new_r
 		if new_r.height() > 1+t.left.height() {
-			newroot = t.aRightIsHigh(newnode)
+			newroot = t.aRightIsHigh(a, newnode)
 		} else {
 			t.height_ = 1 + max(t.left.height(), t.right.height())
 			newroot = t
@@ -635,25 +729,25 @@ func (t *node32[D]) aInsert(x int32) (newroot, newnode, oldnode *node32[D]) {
 	return
 }
 
-func (t *node32[D]) aDelete(key int32) (deleted, newSubTree *node32[D]) {
+func (t *node32[D]) aDelete(a *Arena[D], key int32) (deleted, newSubTree *node32[D]) {
 	if t == nil {
 		return nil, nil
 	}
 
 	if key < t.key {
 		oh := t.left.height()
-		d, tleft := t.left.aDelete(key)
+		d, tleft := t.left.aDelete(a, key)
 		if tleft == t.left {
 			return d, t
 		}
-		return d, t.copy().aRebalanceAfterLeftDeletion(oh, tleft)
+		return d, a.copyNode(t).aRebalanceAfterLeftDeletion(a, oh, tleft)
 	} else if key > t.key {
 		oh := t.right.height()
-		d, tright := t.right.aDelete(key)
+		d, tright := t.right.aDelete(a, key)
 		if tright == t.right {
 			return d, t
 		}
-		return d, t.copy().aRebalanceAfterRightDeletion(oh, tright)
+		return d, a.copyNode(t).aRebalanceAfterRightDeletion(a, oh, tright)
 	}
 
 	if t.height() == LEAF_HEIGHT {
@@ -664,22 +758,22 @@ func (t *node32[D]) aDelete(key int32) (deleted, newSubTree *node32[D]) {
 	// then swapping contents
 	if t.left.height() > t.right.height() {
 		oh := t.left.height()
-		d, tleft := t.left.aDeleteMax()
+		d, tleft := t.left.aDeleteMax(a)
 		r := t
-		t = t.copy()
+		t = a.copyNode(t)
 		t.data, t.key = d.data, d.key
-		return r, t.aRebalanceAfterLeftDeletion(oh, tleft)
+		return r, t.aRebalanceAfterLeftDeletion(a, oh, tleft)
 	}
 
 	oh := t.right.height()
-	d, tright := t.right.aDeleteMin()
+	d, tright := t.right.aDeleteMin(a)
 	r := t
-	t = t.copy()
+	t = a.copyNode(t)
 	t.data, t.key = d.data, d.key
-	return r, t.aRebalanceAfterRightDeletion(oh, tright)
+	return r, t.aRebalanceAfterRightDeletion(a, oh, tright)
 }
 
-func (t *node32[D]) aDeleteMin() (deleted, newSubTree *node32[D]) {
+func (t *node32[D]) aDeleteMin(a *Arena[D]) (deleted, newSubTree *node32[D]) {
 	if t == nil {
 		return nil, nil
 	}
@@ -687,14 +781,14 @@ func (t *node32[D]) aDeleteMin() (deleted, newSubTree *node32[D]) {
 		return t, t.right
 	}
 	oh := t.left.height()
-	d, tleft := t.left.aDeleteMin()
+	d, tleft := t.left.aDeleteMin(a)
 	if tleft == t.left {
 		return d, t
 	}
-	return d, t.copy().aRebalanceAfterLeftDeletion(oh, tleft)
+	return d, a.copyNode(t).aRebalanceAfterLeftDeletion(a, oh, tleft)
 }
 
-func (t *node32[D]) aDeleteMax() (deleted, newSubTree *node32[D]) {
+func (t *node32[D]) aDeleteMax(a *Arena[D]) (deleted, newSubTree *node32[D]) {
 	if t == nil {
 		return nil, nil
 	}
@@ -704,14 +798,14 @@ func (t *node32[D]) aDeleteMax() (deleted, newSubTree *node32[D]) {
 	}
 
 	oh := t.right.height()
-	d, tright := t.right.aDeleteMax()
+	d, tright := t.right.aDeleteMax(a)
 	if tright == t.right {
 		return d, t
 	}
-	return d, t.copy().aRebalanceAfterRightDeletion(oh, tright)
+	return d, a.copyNode(t).aRebalanceAfterRightDeletion(a, oh, tright)
 }
 
-func (t *node32[D]) aRebalanceAfterLeftDeletion(oldLeftHeight int8, tleft *node32[D]) *node32[D] {
+func (t *node32[D]) aRebalanceAfterLeftDeletion(a *Arena[D], oldLeftHeight int8, tleft *node32[D]) *node32[D] {
 	t.left = tleft
 
 	if oldLeftHeight == tleft.height() || oldLeftHeight == t.right.height() {
@@ -726,11 +820,11 @@ func (t *node32[D]) aRebalanceAfterLeftDeletion(oldLeftHeight int8, tleft *node3
 	}
 
 	// left height fell by 1 and it was already less than right height
-	t.right = t.right.copy()
-	return t.aRightIsHigh(nil)
+	t.right = a.copyNode(t.right)
+	return t.aRightIsHigh(a, nil)
 }
 
-func (t *node32[D]) aRebalanceAfterRightDeletion(oldRightHeight int8, tright *node32[D]) *node32[D] {
+func (t *node32[D]) aRebalanceAfterRightDeletion(a *Arena[D], oldRightHeight int8, tright *node32[D]) *node32[D] {
 	t.right = tright
 
 	if oldRightHeight == tright.height() || oldRightHeight == t.left.height() {
@@ -745,18 +839,18 @@ func (t *node32[D]) aRebalanceAfterRightDeletion(oldRightHeight int8, tright *no
 	}
 
 	// right height fell by 1 and it was already less than left height
-	t.left = t.left.copy()
-	return t.aLeftIsHigh(nil)
+	t.left = a.copyNode(t.left)
+	return t.aLeftIsHigh(a, nil)
 }
 
 // aRightIsHigh does rotations necessary to fix a high right child
 // assume that t and t.right are already fresh copies.
-func (t *node32[D]) aRightIsHigh(newnode *node32[D]) *node32[D] {
+func (t *node32[D]) aRightIsHigh(a *Arena[D], newnode *node32[D]) *node32[D] {
 	right := t.right
 	if right.right.height() < right.left.height() {
 		// double rotation
 		if newnode != right.left {
-			right.left = right.left.copy()
+			right.left = a.copyNode(right.left)
 		}
 		t.right = right.leftToRoot()
 	}
@@ -766,12 +860,12 @@ func (t *node32[D]) aRightIsHigh(newnode *node32[D]) *node32[D] {
 
 // aLeftIsHigh does rotations necessary to fix a high left child
 // assume that t and t.left are already fresh copies.
-func (t *node32[D]) aLeftIsHigh(newnode *node32[D]) *node32[D] {
+func (t *node32[D]) aLeftIsHigh(a *Arena[D], newnode *node32[D]) *node32[D] {
 	left := t.left
 	if left.left.height() < left.right.height() {
 		// double rotation
 		if newnode != left.right {
-			left.right = left.right.copy()
+			left.right = a.copyNode(left.right)
 		}
 		t.left = left.rightToRoot()
 	}
