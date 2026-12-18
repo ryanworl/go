@@ -40,10 +40,12 @@ import (
 	"cmd/link/internal/loadpe"
 	"cmd/link/internal/sym"
 	"cmp"
+	"compress/flate"
 	"compress/zlib"
 	"debug/elf"
 	"encoding/binary"
 	"fmt"
+	"hash/adler32"
 	"internal/abi"
 	"log"
 	"math/rand"
@@ -3659,24 +3661,42 @@ func (ctxt *Link) AddDwarfDirectTrampoline(s, target loader.Sym, addend int64, o
 
 // compressSyms compresses syms and returns the contents of the
 // compressed section. If the section would get larger, it returns nil.
-func compressSyms(ctxt *Link, syms []loader.Sym) []byte {
-	ldr := ctxt.loader
-	var total int64
-	for _, sym := range syms {
-		total += ldr.SymSize(sym)
+// adler32Combine combines two Adler-32 checksums (adler1 for block 1 and adler2
+// for block 2 of length len2) into the exact Adler-32 checksum of block1||block2.
+func adler32Combine(adler1, adler2 uint32, len2 int64) uint32 {
+	const base = 65521
+	rem := uint32(len2 % base)
+	sum1 := adler1 & 0xffff
+	sum2 := (rem * sum1) % base
+	sum1 += (adler2 & 0xffff) + base - 1
+	sum2 += ((adler1 >> 16) & 0xffff) + ((adler2 >> 16) & 0xffff) + base - rem
+	if sum1 >= base {
+		sum1 -= base
 	}
+	if sum1 >= base {
+		sum1 -= base
+	}
+	if sum2 >= (base << 1) {
+		sum2 -= (base << 1)
+	}
+	if sum2 >= base {
+		sum2 -= base
+	}
+	return sum1 | (sum2 << 16)
+}
 
-	var buf bytes.Buffer
+func compressHeader(ctxt *Link, total int64) []byte {
+	var hdr bytes.Buffer
 	if ctxt.IsELF {
 		switch ctxt.Arch.PtrSize {
 		case 8:
-			binary.Write(&buf, ctxt.Arch.ByteOrder, elf.Chdr64{
+			binary.Write(&hdr, ctxt.Arch.ByteOrder, elf.Chdr64{
 				Type:      uint32(elf.COMPRESS_ZLIB),
 				Size:      uint64(total),
 				Addralign: uint64(ctxt.Arch.Alignment),
 			})
 		case 4:
-			binary.Write(&buf, ctxt.Arch.ByteOrder, elf.Chdr32{
+			binary.Write(&hdr, ctxt.Arch.ByteOrder, elf.Chdr32{
 				Type:      uint32(elf.COMPRESS_ZLIB),
 				Size:      uint32(total),
 				Addralign: uint32(ctxt.Arch.Alignment),
@@ -3685,56 +3705,300 @@ func compressSyms(ctxt *Link, syms []loader.Sym) []byte {
 			log.Fatalf("can't compress header size:%d", ctxt.Arch.PtrSize)
 		}
 	} else {
-		buf.Write([]byte("ZLIB"))
+		hdr.Write([]byte("ZLIB"))
 		var sizeBytes [8]byte
 		binary.BigEndian.PutUint64(sizeBytes[:], uint64(total))
-		buf.Write(sizeBytes[:])
+		hdr.Write(sizeBytes[:])
+	}
+	return hdr.Bytes()
+}
+
+// dwarfCompressChunkSize is the fixed uncompressed target size per parallel
+// RFC-1950/1951 deflate block. Keeping it independent of GOMAXPROCS ensures
+// deterministic, reproducible binary output across core counts.
+const dwarfCompressChunkSize = 256 << 10
+
+type dwarfCompressJob struct {
+	sectIdx int
+	chunk   int
+	// Either raw != nil (single-symbol slice) or syms != nil (multi-symbol range of size rawSize).
+	raw     []byte
+	syms    []loader.Sym
+	rawSize int64
+	isLast  bool
+}
+
+type dwarfChunkRes struct {
+	data   []byte
+	adler  uint32
+	rawLen int64
+}
+
+func compressSyms(ctxt *Link, syms []loader.Sym) []byte {
+	out := compressDwarfSections(ctxt, [][]loader.Sym{syms})
+	return out[0]
+}
+
+// compressDwarfSections compresses all DWARF sections in parallel using a shared
+// bounded worker pool where each worker reuses its flate.Writer and scratch buffer.
+// Chunk boundaries depend only on symbol sizes and dwarfCompressChunkSize, so output
+// is 100% deterministic across all GOMAXPROCS values.
+func compressDwarfSections(ctxt *Link, sections [][]loader.Sym) [][]byte {
+	ldr := ctxt.loader
+	nsec := len(sections)
+	totals := make([]int64, nsec)
+	hdrs := make([][]byte, nsec)
+	sectResults := make([][]dwarfChunkRes, nsec)
+	var jobs []dwarfCompressJob
+
+	// Single-stream results for small sections (< 2*dwarfCompressChunkSize).
+	smallOut := make([][]byte, nsec)
+	var smallJobs []int
+
+	for si, syms := range sections {
+		var total int64
+		for _, sym := range syms {
+			total += ldr.SymSize(sym)
+		}
+		totals[si] = total
+		hdrs[si] = compressHeader(ctxt, total)
+
+		if total < 2*dwarfCompressChunkSize {
+			smallJobs = append(smallJobs, si)
+			continue
+		}
+
+		if len(syms) == 1 {
+			s := syms[0]
+			P := ldr.Data(s)
+			if relocs := ldr.Relocs(s); relocs.Count() != 0 {
+				buf := make([]byte, total)
+				copy(buf, P)
+				st := ctxt.makeRelocSymState()
+				st.relocsym(s, buf[:len(P)])
+				P = buf
+			} else if int64(len(P)) < total {
+				buf := make([]byte, total)
+				copy(buf, P)
+				P = buf
+			}
+			nchunks := int((total + dwarfCompressChunkSize - 1) / dwarfCompressChunkSize)
+			sectResults[si] = make([]dwarfChunkRes, nchunks)
+			for c := 0; c < nchunks; c++ {
+				lo := int64(c) * dwarfCompressChunkSize
+				hi := lo + dwarfCompressChunkSize
+				if hi > total {
+					hi = total
+				}
+				jobs = append(jobs, dwarfCompressJob{
+					sectIdx: si,
+					chunk:   c,
+					raw:     P[lo:hi],
+					rawSize: hi - lo,
+					isLast:  c == nchunks-1,
+				})
+			}
+		} else {
+			type symChunk struct {
+				lo, hi int
+				size   int64
+			}
+			var chunks []symChunk
+			lo := 0
+			var cur int64
+			for i, s := range syms {
+				cur += ldr.SymSize(s)
+				if cur >= dwarfCompressChunkSize {
+					chunks = append(chunks, symChunk{lo: lo, hi: i + 1, size: cur})
+					lo = i + 1
+					cur = 0
+				}
+			}
+			if lo < len(syms) {
+				if len(chunks) > 0 && cur < dwarfCompressChunkSize/4 {
+					chunks[len(chunks)-1].hi = len(syms)
+					chunks[len(chunks)-1].size += cur
+				} else {
+					chunks = append(chunks, symChunk{lo: lo, hi: len(syms), size: cur})
+				}
+			}
+			nchunks := len(chunks)
+			sectResults[si] = make([]dwarfChunkRes, nchunks)
+			for c, ch := range chunks {
+				jobs = append(jobs, dwarfCompressJob{
+					sectIdx: si,
+					chunk:   c,
+					syms:    syms[ch.lo:ch.hi],
+					rawSize: ch.size,
+					isLast:  c == nchunks-1,
+				})
+			}
+		}
 	}
 
-	var relocbuf []byte // temporary buffer for applying relocations
+	totalWork := len(jobs) + len(smallJobs)
+	nworkers := runtime.GOMAXPROCS(0)
+	if nworkers > 16 {
+		nworkers = 16
+	}
+	if nworkers > totalWork {
+		nworkers = totalWork
+	}
+	if nworkers < 1 {
+		nworkers = 1
+	}
 
-	// Using zlib.BestSpeed achieves very nearly the same
-	// compression levels of zlib.DefaultCompression, but takes
-	// substantially less time. This is important because DWARF
-	// compression can be a significant fraction of link time.
-	z, err := zlib.NewWriterLevel(&buf, zlib.BestSpeed)
-	if err != nil {
-		log.Fatalf("NewWriterLevel failed: %s", err)
-	}
-	st := ctxt.makeRelocSymState()
-	for _, s := range syms {
-		// Symbol data may be read-only. Apply relocations in a
-		// temporary buffer, and immediately write it out.
-		P := ldr.Data(s)
-		relocs := ldr.Relocs(s)
-		if relocs.Count() != 0 {
-			relocbuf = append(relocbuf[:0], P...)
-			P = relocbuf
-			st.relocsym(s, P)
-		}
-		if _, err := z.Write(P); err != nil {
-			log.Fatalf("compression failed: %s", err)
-		}
-		for i := ldr.SymSize(s) - int64(len(P)); i > 0; {
-			b := zeros[:]
-			if i < int64(len(b)) {
-				b = b[:i]
+	var nextJob atomic.Int64
+	var wg sync.WaitGroup
+	worker := func() {
+		defer wg.Done()
+		st := ctxt.makeRelocSymState()
+		var rawBuf []byte
+		var fw *flate.Writer
+		var zw *zlib.Writer
+		for {
+			idx := int(nextJob.Add(1) - 1)
+			if idx >= totalWork {
+				return
 			}
-			n, err := z.Write(b)
-			if err != nil {
-				log.Fatalf("compression failed: %s", err)
+			if idx < len(jobs) {
+				job := &jobs[idx]
+				raw := job.raw
+				if raw == nil {
+					need := int(job.rawSize)
+					if cap(rawBuf) < need {
+						rawBuf = make([]byte, need)
+					} else {
+						rawBuf = rawBuf[:need]
+					}
+					off := int64(0)
+					for _, s := range job.syms {
+						P := ldr.Data(s)
+						sz := ldr.SymSize(s)
+						dst := rawBuf[off : off+int64(len(P))]
+						copy(dst, P)
+						if int64(len(P)) < sz {
+							clear(rawBuf[off+int64(len(P)) : off+sz])
+						}
+						if relocs := ldr.Relocs(s); relocs.Count() != 0 {
+							st.relocsym(s, dst)
+						}
+						off += sz
+					}
+					raw = rawBuf
+				}
+				adler := adler32.Checksum(raw)
+				var cbuf bytes.Buffer
+				cbuf.Grow(len(raw)/2 + 64)
+				if fw == nil {
+					var err error
+					fw, err = flate.NewWriter(&cbuf, flate.BestSpeed)
+					if err != nil {
+						log.Fatalf("flate.NewWriter failed: %s", err)
+					}
+				} else {
+					fw.Reset(&cbuf)
+				}
+				if _, err := fw.Write(raw); err != nil {
+					log.Fatalf("compression failed: %s", err)
+				}
+				if job.isLast {
+					if err := fw.Close(); err != nil {
+						log.Fatalf("compression failed: %s", err)
+					}
+				} else {
+					if err := fw.Flush(); err != nil {
+						log.Fatalf("compression failed: %s", err)
+					}
+				}
+				sectResults[job.sectIdx][job.chunk] = dwarfChunkRes{
+					data:   cbuf.Bytes(),
+					adler:  adler,
+					rawLen: int64(len(raw)),
+				}
+			} else {
+				si := smallJobs[idx-len(jobs)]
+				total := totals[si]
+				hdr := hdrs[si]
+				var buf bytes.Buffer
+				buf.Grow(len(hdr) + int(total/2) + 64)
+				buf.Write(hdr)
+				if zw == nil {
+					var err error
+					zw, err = zlib.NewWriterLevel(&buf, zlib.BestSpeed)
+					if err != nil {
+						log.Fatalf("NewWriterLevel failed: %s", err)
+					}
+				} else {
+					zw.Reset(&buf)
+				}
+				var relocbuf []byte
+				for _, s := range sections[si] {
+					P := ldr.Data(s)
+					if relocs := ldr.Relocs(s); relocs.Count() != 0 {
+						relocbuf = append(relocbuf[:0], P...)
+						P = relocbuf
+						st.relocsym(s, P)
+					}
+					if _, err := zw.Write(P); err != nil {
+						log.Fatalf("compression failed: %s", err)
+					}
+					for i := ldr.SymSize(s) - int64(len(P)); i > 0; {
+						b := zeros[:]
+						if i < int64(len(b)) {
+							b = b[:i]
+						}
+						n, err := zw.Write(b)
+						if err != nil {
+							log.Fatalf("compression failed: %s", err)
+						}
+						i -= int64(n)
+					}
+				}
+				if err := zw.Close(); err != nil {
+					log.Fatalf("compression failed: %s", err)
+				}
+				if int64(buf.Len()) < total {
+					smallOut[si] = buf.Bytes()
+				}
 			}
-			i -= int64(n)
 		}
 	}
-	if err := z.Close(); err != nil {
-		log.Fatalf("compression failed: %s", err)
+	wg.Add(nworkers)
+	for w := 0; w < nworkers; w++ {
+		go worker()
 	}
-	if int64(buf.Len()) >= total {
-		// Compression didn't save any space.
-		return nil
+	wg.Wait()
+
+	out := make([][]byte, nsec)
+	for si := 0; si < nsec; si++ {
+		results := sectResults[si]
+		if results == nil {
+			out[si] = smallOut[si]
+			continue
+		}
+		hdr := hdrs[si]
+		totalOut := int64(len(hdr)) + 2 + 4
+		for i := range results {
+			totalOut += int64(len(results[i].data))
+		}
+		if totalOut >= totals[si] {
+			continue
+		}
+		buf := make([]byte, totalOut)
+		pos := copy(buf, hdr)
+		buf[pos] = 0x78
+		buf[pos+1] = 0x01
+		pos += 2
+		adler := uint32(1)
+		for i := range results {
+			pos += copy(buf[pos:], results[i].data)
+			adler = adler32Combine(adler, results[i].adler, results[i].rawLen)
+		}
+		binary.BigEndian.PutUint32(buf[pos:], adler)
+		out[si] = buf
 	}
-	return buf.Bytes()
+	return out
 }
 
 // writeUleb128FixedLength writes out value v in LEB128 encoded

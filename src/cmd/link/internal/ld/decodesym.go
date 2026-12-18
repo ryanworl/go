@@ -81,8 +81,45 @@ func decodetypeIfaceMethodCount(arch *sys.Arch, p []byte) int64 {
 }
 
 func decodeReloc(ldr *loader.Loader, symIdx loader.Sym, relocs *loader.Relocs, off int32) loader.Reloc {
-	for j := 0; j < relocs.Count(); j++ {
+	n := relocs.Count()
+	for j := 0; j < n; j++ {
 		rel := relocs.At(j)
+		if rel.Off() == off {
+			return rel
+		}
+	}
+	return loader.Reloc{}
+}
+
+// decodeRelocCursor advances *cursor over relocs (typically sorted by Off) to
+// find a relocation at off in O(1) amortized time, falling back to full scan if
+// relocations are not in offset order.
+func decodeRelocCursor(relocs *loader.Relocs, off int32, cursor *int) loader.Reloc {
+	n := relocs.Count()
+	j := *cursor
+	for j < n {
+		rel := relocs.At(j)
+		ro := rel.Off()
+		if ro == off {
+			*cursor = j + 1
+			return rel
+		}
+		if ro > off {
+			// Check earlier entries only if relocs might be unsorted; in normal
+			// Go objects relocs are ascending so break and scan prefix only if needed.
+			break
+		}
+		j++
+	}
+	*cursor = j
+	for k := 0; k < j; k++ {
+		rel := relocs.At(k)
+		if rel.Off() == off {
+			return rel
+		}
+	}
+	for k := j; k < n; k++ {
+		rel := relocs.At(k)
 		if rel.Off() == off {
 			return rel
 		}
@@ -95,18 +132,34 @@ func decodeRelocSym(ldr *loader.Loader, symIdx loader.Sym, relocs *loader.Relocs
 }
 
 // decodetypeName decodes the name from a reflect.name.
+func decodetypeNameFromSym(ldr *loader.Loader, r loader.Sym) (string, bool) {
+	if r == 0 {
+		return "", false
+	}
+	data := ldr.DataString(r)
+	if len(data) < 2 {
+		return "", false
+	}
+	embedded := data[0]&(1<<3) != 0
+	if b := data[1]; b < 0x80 {
+		return data[2 : 2+int(b)], embedded
+	}
+	raw := ldr.Data(r)
+	nameLen, nameLenLen := binary.Uvarint(raw[1:])
+	return data[1+nameLenLen : 1+nameLenLen+int(nameLen)], embedded
+}
+
 func decodetypeName(ldr *loader.Loader, symIdx loader.Sym, relocs *loader.Relocs, off int) string {
 	r := decodeRelocSym(ldr, symIdx, relocs, int32(off))
 	if r == 0 {
 		return ""
 	}
-
 	data := ldr.DataString(r)
-	n := 1 + binary.MaxVarintLen64
-	if len(data) < n {
-		n = len(data)
+	if b := data[1]; b < 0x80 {
+		return data[2 : 2+int(b)]
 	}
-	nameLen, nameLenLen := binary.Uvarint([]byte(data[1:n]))
+	raw := ldr.Data(r)
+	nameLen, nameLenLen := binary.Uvarint(raw[1:])
 	return data[1+nameLenLen : 1+nameLenLen+int(nameLen)]
 }
 

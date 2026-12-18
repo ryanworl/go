@@ -32,6 +32,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // dwctxt is a wrapper intended to satisfy the method set of
@@ -68,6 +69,10 @@ type dwctxt struct {
 	// Used at various points in that parallel portion of DWARF gen to
 	// protect against conflicting updates to globals (such as "gdbscript")
 	dwmu *sync.Mutex
+
+	// Bulk-allocation slabs used in single-threaded DIE/attr construction.
+	dieBatch  []dwarf.DWDie
+	attrBatch []dwarf.DWAttr
 }
 
 type dwarfTrampoline struct {
@@ -82,35 +87,39 @@ type dwarfTrampoline struct {
 // DwAttr objects contain references to symbols via this type.
 type dwSym loader.Sym
 
-func (c dwctxt) PtrSize() int {
+func (c *dwctxt) PtrSize() int {
 	return c.arch.PtrSize
 }
 
-func (c dwctxt) Size(s dwarf.Sym) int64 {
+func (c *dwctxt) Size(s dwarf.Sym) int64 {
 	return int64(len(c.ldr.Data(loader.Sym(s.(dwSym)))))
 }
 
-func (c dwctxt) AddInt(s dwarf.Sym, size int, i int64) {
+func (c *dwctxt) AddInt(s dwarf.Sym, size int, i int64) {
 	ds := loader.Sym(s.(dwSym))
-	dsu := c.ldr.MakeSymbolUpdater(ds)
+	var dsu loader.SymbolBuilder
+	c.ldr.InitSymbolUpdater(ds, &dsu)
 	dsu.AddUintXX(c.arch, uint64(i), size)
 }
 
-func (c dwctxt) AddBytes(s dwarf.Sym, b []byte) {
+func (c *dwctxt) AddBytes(s dwarf.Sym, b []byte) {
 	ds := loader.Sym(s.(dwSym))
-	dsu := c.ldr.MakeSymbolUpdater(ds)
+	var dsu loader.SymbolBuilder
+	c.ldr.InitSymbolUpdater(ds, &dsu)
 	dsu.AddBytes(b)
 }
 
-func (c dwctxt) AddString(s dwarf.Sym, v string) {
+func (c *dwctxt) AddString(s dwarf.Sym, v string) {
 	ds := loader.Sym(s.(dwSym))
-	dsu := c.ldr.MakeSymbolUpdater(ds)
+	var dsu loader.SymbolBuilder
+	c.ldr.InitSymbolUpdater(ds, &dsu)
 	dsu.Addstring(v)
 }
 
-func (c dwctxt) AddAddress(s dwarf.Sym, data any, value int64) {
+func (c *dwctxt) AddAddress(s dwarf.Sym, data any, value int64) {
 	ds := loader.Sym(s.(dwSym))
-	dsu := c.ldr.MakeSymbolUpdater(ds)
+	var dsu loader.SymbolBuilder
+	c.ldr.InitSymbolUpdater(ds, &dsu)
 	if value != 0 {
 		value -= dsu.Value()
 	}
@@ -118,9 +127,10 @@ func (c dwctxt) AddAddress(s dwarf.Sym, data any, value int64) {
 	dsu.AddAddrPlus(c.arch, tgtds, value)
 }
 
-func (c dwctxt) AddCURelativeAddress(s dwarf.Sym, data any, value int64) {
+func (c *dwctxt) AddCURelativeAddress(s dwarf.Sym, data any, value int64) {
 	ds := loader.Sym(s.(dwSym))
-	dsu := c.ldr.MakeSymbolUpdater(ds)
+	var dsu loader.SymbolBuilder
+	c.ldr.InitSymbolUpdater(ds, &dsu)
 	if value != 0 {
 		value -= dsu.Value()
 	}
@@ -128,9 +138,10 @@ func (c dwctxt) AddCURelativeAddress(s dwarf.Sym, data any, value int64) {
 	dsu.AddCURelativeAddrPlus(c.arch, tgtds, value)
 }
 
-func (c dwctxt) AddSectionOffset(s dwarf.Sym, size int, t any, ofs int64) {
+func (c *dwctxt) AddSectionOffset(s dwarf.Sym, size int, t any, ofs int64) {
 	ds := loader.Sym(s.(dwSym))
-	dsu := c.ldr.MakeSymbolUpdater(ds)
+	var dsu loader.SymbolBuilder
+	c.ldr.InitSymbolUpdater(ds, &dsu)
 	tds := loader.Sym(t.(dwSym))
 	switch size {
 	default:
@@ -140,13 +151,14 @@ func (c dwctxt) AddSectionOffset(s dwarf.Sym, size int, t any, ofs int64) {
 	dsu.AddSymRef(c.arch, tds, ofs, objabi.R_ADDROFF, size)
 }
 
-func (c dwctxt) AddDWARFAddrSectionOffset(s dwarf.Sym, t any, ofs int64) {
+func (c *dwctxt) AddDWARFAddrSectionOffset(s dwarf.Sym, t any, ofs int64) {
 	size := 4
 	if isDwarf64(c.linkctxt) {
 		size = 8
 	}
 	ds := loader.Sym(s.(dwSym))
-	dsu := c.ldr.MakeSymbolUpdater(ds)
+	var dsu loader.SymbolBuilder
+	c.ldr.InitSymbolUpdater(ds, &dsu)
 	tds := loader.Sym(t.(dwSym))
 	switch size {
 	default:
@@ -156,28 +168,29 @@ func (c dwctxt) AddDWARFAddrSectionOffset(s dwarf.Sym, t any, ofs int64) {
 	dsu.AddSymRef(c.arch, tds, ofs, objabi.R_DWARFSECREF, size)
 }
 
-func (c dwctxt) AddIndirectTextRef(s dwarf.Sym, t any) {
+func (c *dwctxt) AddIndirectTextRef(s dwarf.Sym, t any) {
 	ds := loader.Sym(s.(dwSym))
-	dsu := c.ldr.MakeSymbolUpdater(ds)
+	var dsu loader.SymbolBuilder
+	c.ldr.InitSymbolUpdater(ds, &dsu)
 	tds := loader.Sym(t.(dwSym))
 	dsu.AddSymRef(c.arch, tds, 0, objabi.R_DWTXTADDR_U4, 4)
 }
 
-func (c dwctxt) Logf(format string, args ...any) {
+func (c *dwctxt) Logf(format string, args ...any) {
 	c.linkctxt.Logf(format, args...)
 }
 
 // At the moment these interfaces are only used in the compiler.
 
-func (c dwctxt) CurrentOffset(s dwarf.Sym) int64 {
+func (c *dwctxt) CurrentOffset(s dwarf.Sym) int64 {
 	panic("should be used only in the compiler")
 }
 
-func (c dwctxt) RecordDclReference(s dwarf.Sym, t dwarf.Sym, dclIdx int, inlIndex int) {
+func (c *dwctxt) RecordDclReference(s dwarf.Sym, t dwarf.Sym, dclIdx int, inlIndex int) {
 	panic("should be used only in the compiler")
 }
 
-func (c dwctxt) RecordChildDieOffsets(s dwarf.Sym, vars []*dwarf.Var, offsets []int32) {
+func (c *dwctxt) RecordChildDieOffsets(s dwarf.Sym, vars []*dwarf.Var, offsets []int32) {
 	panic("should be used only in the compiler")
 }
 
@@ -257,6 +270,20 @@ func newattr(die *dwarf.DWDie, attr uint16, cls int, value int64, data any) {
 	a.Data = data
 }
 
+func (d *dwctxt) newattr(die *dwarf.DWDie, attr uint16, cls int, value int64, data any) {
+	if len(d.attrBatch) == 0 {
+		d.attrBatch = make([]dwarf.DWAttr, 512)
+	}
+	a := &d.attrBatch[0]
+	d.attrBatch = d.attrBatch[1:]
+	a.Link = die.Attr
+	die.Attr = a
+	a.Atr = attr
+	a.Cls = uint8(cls)
+	a.Value = value
+	a.Data = data
+}
+
 // Each DIE (except the root ones) has at least 1 attribute: its
 // name. getattr moves the desired one to the front so
 // frequently searched ones are found faster.
@@ -288,12 +315,16 @@ func getattr(die *dwarf.DWDie, attr uint16) *dwarf.DWAttr {
 // instance).
 // FIXME: it would be more efficient to bulk-allocate DIEs.
 func (d *dwctxt) newdie(parent *dwarf.DWDie, abbrev int, name string) *dwarf.DWDie {
-	die := new(dwarf.DWDie)
+	if len(d.dieBatch) == 0 {
+		d.dieBatch = make([]dwarf.DWDie, 256)
+	}
+	die := &d.dieBatch[0]
+	d.dieBatch = d.dieBatch[1:]
 	die.Abbrev = abbrev
 	die.Link = parent.Child
 	parent.Child = die
 
-	newattr(die, dwarf.DW_AT_name, dwarf.DW_CLS_STRING, int64(len(name)), name)
+	d.newattr(die, dwarf.DW_AT_name, dwarf.DW_CLS_STRING, int64(len(name)), name)
 
 	// Sanity check: all DIEs created in the linker should be named.
 	if name == "" {
@@ -318,7 +349,8 @@ func (d *dwctxt) newdie(parent *dwarf.DWDie, abbrev int, name string) *dwarf.DWD
 		st = sym.SDWARFTYPE
 	}
 	ds := d.ldr.LookupOrCreateSym(dwarf.InfoPrefix+name, 0)
-	dsu := d.ldr.MakeSymbolUpdater(ds)
+	var dsu loader.SymbolBuilder
+	d.ldr.InitSymbolUpdater(ds, &dsu)
 	dsu.SetType(st)
 	d.ldr.SetAttrNotInSymbolTable(ds, true)
 	d.ldr.SetAttrReachable(ds, true)
@@ -406,7 +438,7 @@ func (d *dwctxt) newrefattr(die *dwarf.DWDie, attr uint16, ref loader.Sym) {
 	if ref == 0 {
 		return
 	}
-	newattr(die, attr, dwarf.DW_CLS_REFERENCE, 0, dwSym(ref))
+	d.newattr(die, attr, dwarf.DW_CLS_REFERENCE, 0, dwSym(ref))
 }
 
 func (d *dwctxt) dtolsym(s dwarf.Sym) loader.Sym {
@@ -431,7 +463,8 @@ func (d *dwctxt) putdie(syms []loader.Sym, die *dwarf.DWDie) []loader.Sym {
 		for die := die.Child; die != nil; die = die.Link {
 			syms = d.putdie(syms, die)
 		}
-		dsu := d.ldr.MakeSymbolUpdater(syms[len(syms)-1])
+		var dsu loader.SymbolBuilder
+		d.ldr.InitSymbolUpdater(syms[len(syms)-1], &dsu)
 		dsu.AddUint8(0)
 	}
 	return syms
@@ -502,7 +535,8 @@ func (d *dwctxt) dotypedef(parent *dwarf.DWDie, name string, def *dwarf.DWDie) *
 	// do lookups of typedef symbols by name, so this is going
 	// to be an anonymous symbol (we want this for perf reasons).
 	tds := d.ldr.CreateExtSym("", 0)
-	tdsu := d.ldr.MakeSymbolUpdater(tds)
+	var tdsu loader.SymbolBuilder
+	d.ldr.InitSymbolUpdater(tds, &tdsu)
 	tdsu.SetType(sym.SDWARFTYPE)
 	def.Sym = dwSym(tds)
 	d.ldr.SetAttrNotInSymbolTable(tds, true)
@@ -561,8 +595,8 @@ func (d *dwctxt) newtype(gotype loader.Sym) *dwarf.DWDie {
 	switch kind {
 	case abi.Bool:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_BASETYPE, name)
-		newattr(die, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_boolean, 0)
-		newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
+		d.newattr(die, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_boolean, 0)
+		d.newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
 
 	case abi.Int,
 		abi.Int8,
@@ -570,8 +604,8 @@ func (d *dwctxt) newtype(gotype loader.Sym) *dwarf.DWDie {
 		abi.Int32,
 		abi.Int64:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_BASETYPE, name)
-		newattr(die, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_signed, 0)
-		newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
+		d.newattr(die, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_signed, 0)
+		d.newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
 
 	case abi.Uint,
 		abi.Uint8,
@@ -580,31 +614,31 @@ func (d *dwctxt) newtype(gotype loader.Sym) *dwarf.DWDie {
 		abi.Uint64,
 		abi.Uintptr:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_BASETYPE, name)
-		newattr(die, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_unsigned, 0)
-		newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
+		d.newattr(die, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_unsigned, 0)
+		d.newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
 
 	case abi.Float32,
 		abi.Float64:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_BASETYPE, name)
-		newattr(die, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_float, 0)
-		newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
+		d.newattr(die, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_float, 0)
+		d.newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
 
 	case abi.Complex64,
 		abi.Complex128:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_BASETYPE, name)
-		newattr(die, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_complex_float, 0)
-		newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
+		d.newattr(die, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_complex_float, 0)
+		d.newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
 
 	case abi.Array:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_ARRAYTYPE, name)
 		typedefdie = d.dotypedef(&dwtypes, name, die)
-		newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
+		d.newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
 		s := decodetypeArrayElem(d.linkctxt, d.arch, gotype)
 		d.newrefattr(die, dwarf.DW_AT_type, d.defgotype(s))
 		fld := d.newdie(die, dwarf.DW_ABRV_ARRAYRANGE, "range")
 
 		// use actual length not upper bound; correct for 0-length arrays.
-		newattr(fld, dwarf.DW_AT_count, dwarf.DW_CLS_CONSTANT, decodetypeArrayLen(d.ldr, d.arch, gotype), 0)
+		d.newattr(fld, dwarf.DW_AT_count, dwarf.DW_CLS_CONSTANT, decodetypeArrayLen(d.ldr, d.arch, gotype), 0)
 
 		d.newrefattr(fld, dwarf.DW_AT_type, d.uintptrInfoSym)
 
@@ -618,7 +652,7 @@ func (d *dwctxt) newtype(gotype loader.Sym) *dwarf.DWDie {
 
 	case abi.Func:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_FUNCTYPE, name)
-		newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
+		d.newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
 		typedefdie = d.dotypedef(&dwtypes, name, die)
 		data := d.ldr.Data(gotype)
 		// FIXME: add caching or reuse reloc slice.
@@ -639,7 +673,7 @@ func (d *dwctxt) newtype(gotype loader.Sym) *dwarf.DWDie {
 			s := decodetypeFuncOutType(d.ldr, d.arch, gotype, &relocs, i)
 			sn := d.ldr.SymName(s)
 			fld := d.newdie(die, dwarf.DW_ABRV_FUNCTYPEOUTPARAM, sn[5:])
-			newattr(fld, dwarf.DW_AT_variable_parameter, dwarf.DW_CLS_FLAG, 1, 0)
+			d.newattr(fld, dwarf.DW_AT_variable_parameter, dwarf.DW_CLS_FLAG, 1, 0)
 			d.newrefattr(fld, dwarf.DW_AT_type, d.defgotype(s))
 		}
 
@@ -658,9 +692,12 @@ func (d *dwctxt) newtype(gotype loader.Sym) *dwarf.DWDie {
 
 	case abi.Map:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_MAPTYPE, name)
-		s := decodetypeMapKey(d.ldr, d.arch, gotype)
+		relocs := d.ldr.Relocs(gotype)
+		cs := int32(commonsize(d.arch))
+		rcur := 0
+		s := decodeRelocCursor(&relocs, cs, &rcur).Sym()
 		d.newrefattr(die, dwarf.DW_AT_go_key, d.defgotype(s))
-		s = decodetypeMapValue(d.ldr, d.arch, gotype)
+		s = decodeRelocCursor(&relocs, cs+int32(d.arch.PtrSize), &rcur).Sym()
 		d.newrefattr(die, dwarf.DW_AT_go_elem, d.defgotype(s))
 		// Save gotype for use in synthesizemaptypes. We could synthesize here,
 		// but that would change the order of the DIEs.
@@ -675,33 +712,52 @@ func (d *dwctxt) newtype(gotype loader.Sym) *dwarf.DWDie {
 	case abi.Slice:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_SLICETYPE, name)
 		typedefdie = d.dotypedef(&dwtypes, name, die)
-		newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
+		d.newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
 		s := decodetypeArrayElem(d.linkctxt, d.arch, gotype)
 		elem := d.defgotype(s)
 		d.newrefattr(die, dwarf.DW_AT_go_elem, elem)
 
 	case abi.String:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_STRINGTYPE, name)
-		newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
+		d.newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
 
 	case abi.Struct:
 		die = d.newdie(&dwtypes, dwarf.DW_ABRV_STRUCTTYPE, name)
 		typedefdie = d.dotypedef(&dwtypes, name, die)
-		newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
-		nfields := decodetypeStructFieldCount(d.ldr, d.arch, gotype)
-		for i := 0; i < nfields; i++ {
-			f := decodetypeStructFieldName(d.ldr, d.arch, gotype, i)
-			s := decodetypeStructFieldType(d.linkctxt, d.arch, gotype, i)
-			if f == "" {
-				sn := d.ldr.SymName(s)
-				f = sn[5:] // skip "type:"
+		d.newattr(die, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, bytesize, 0)
+		data := d.ldr.Data(gotype)
+		nfields := int(decodeInuxi(d.arch, data[commonsize(d.arch)+2*d.arch.PtrSize:], d.arch.PtrSize))
+		if nfields > 0 {
+			relocs := d.ldr.Relocs(gotype)
+			baseOff := abi.RTypeSize(abi.Struct, d.arch.PtrSize)
+			if decodetypeHasUncommon(d.arch, data) {
+				baseOff += uncommonSize(d.arch)
 			}
-			fld := d.newdie(die, dwarf.DW_ABRV_STRUCTFIELD, f)
-			d.newrefattr(fld, dwarf.DW_AT_type, d.defgotype(s))
-			offset := decodetypeStructFieldOffset(d.ldr, d.arch, gotype, i)
-			newmemberoffsetattr(fld, int32(offset))
-			if decodetypeStructFieldEmbedded(d.ldr, d.arch, gotype, i) {
-				newattr(fld, dwarf.DW_AT_go_embedded_field, dwarf.DW_CLS_FLAG, 1, 0)
+			sfSize := structfieldSize(d.arch)
+			ptrSize := d.arch.PtrSize
+			isDyn := d.ldr.SymType(gotype) == sym.SDYNIMPORT
+			rcur := 0
+			for i := 0; i < nfields; i++ {
+				off := baseOff + i*sfSize
+				nameSym := decodeRelocCursor(&relocs, int32(off), &rcur).Sym()
+				f, embedded := decodetypeNameFromSym(d.ldr, nameSym)
+				var s loader.Sym
+				if isDyn {
+					s = decodetypeStructFieldType(d.linkctxt, d.arch, gotype, i)
+				} else {
+					s = decodeRelocCursor(&relocs, int32(off+ptrSize), &rcur).Sym()
+				}
+				if f == "" {
+					sn := d.ldr.SymName(s)
+					f = sn[5:] // skip "type:"
+				}
+				fld := d.newdie(die, dwarf.DW_ABRV_STRUCTFIELD, f)
+				d.newrefattr(fld, dwarf.DW_AT_type, d.defgotype(s))
+				offset := int64(decodeInuxi(d.arch, data[off+2*ptrSize:], ptrSize))
+				newmemberoffsetattr(fld, int32(offset))
+				if embedded {
+					d.newattr(fld, dwarf.DW_AT_go_embedded_field, dwarf.DW_CLS_FLAG, 1, 0)
+				}
 			}
 		}
 
@@ -714,10 +770,10 @@ func (d *dwctxt) newtype(gotype loader.Sym) *dwarf.DWDie {
 		d.newrefattr(die, dwarf.DW_AT_type, d.mustFind("<unspecified>"))
 	}
 
-	newattr(die, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(kind), 0)
+	d.newattr(die, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(kind), 0)
 
 	if d.ldr.AttrReachable(gotype) {
-		newattr(die, dwarf.DW_AT_go_runtime_type, dwarf.DW_CLS_GO_TYPEREF, 0, dwSym(gotype))
+		d.newattr(die, dwarf.DW_AT_go_runtime_type, dwarf.DW_CLS_GO_TYPEREF, 0, dwSym(gotype))
 	}
 
 	// Sanity check.
@@ -765,8 +821,8 @@ func (d *dwctxt) defptrto(dwtype loader.Sym) loader.Sym {
 	// pointers of slices. Link to the ones we can find.
 	gts := d.ldr.Lookup("type:"+ptrname, 0)
 	if gts != 0 && d.ldr.AttrReachable(gts) {
-		newattr(pdie, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(abi.Pointer), 0)
-		newattr(pdie, dwarf.DW_AT_go_runtime_type, dwarf.DW_CLS_GO_TYPEREF, 0, dwSym(gts))
+		d.newattr(pdie, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(abi.Pointer), 0)
+		d.newattr(pdie, dwarf.DW_AT_go_runtime_type, dwarf.DW_CLS_GO_TYPEREF, 0, dwSym(gts))
 	}
 
 	if gts != 0 {
@@ -788,7 +844,7 @@ func (d *dwctxt) copychildrenexcept(ctxt *Link, dst *dwarf.DWDie, src *dwarf.DWD
 		}
 		c := d.newdie(dst, src.Abbrev, getattr(src, dwarf.DW_AT_name).Data.(string))
 		for a := src.Attr; a != nil; a = a.Link {
-			newattr(c, a.Atr, int(a.Cls), a.Value, a.Data)
+			d.newattr(c, a.Atr, int(a.Cls), a.Value, a.Data)
 		}
 		d.copychildrenexcept(ctxt, c, src, nil)
 	}
@@ -890,9 +946,13 @@ func (d *dwctxt) synthesizemaptypes(ctxt *Link, die *dwarf.DWDie) {
 		}
 		gotype := loader.Sym(getattr(die, dwarf.DW_AT_type).Data.(dwSym))
 
-		keyType := decodetypeMapKey(d.ldr, d.arch, gotype)
-		valType := decodetypeMapValue(d.ldr, d.arch, gotype)
-		groupType := decodetypeMapGroup(d.ldr, d.arch, gotype)
+		relocs := d.ldr.Relocs(gotype)
+		cs := int32(commonsize(d.arch))
+		ps := int32(d.arch.PtrSize)
+		rcur := 0
+		keyType := decodeRelocCursor(&relocs, cs, &rcur).Sym()
+		valType := decodeRelocCursor(&relocs, cs+ps, &rcur).Sym()
+		groupType := decodeRelocCursor(&relocs, cs+2*ps, &rcur).Sym()
 
 		keyType = d.walksymtypedef(d.defgotype(keyType))
 		valType = d.walksymtypedef(d.defgotype(valType))
@@ -910,16 +970,16 @@ func (d *dwctxt) synthesizemaptypes(ctxt *Link, die *dwarf.DWDie) {
 			// *[lengthMask+1]group[K,V], but the length is
 			// variable, so we can't statically record the length.
 			d.substitutetype(dwh, "data", d.defptrto(groupType))
-			newattr(dwh, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, getattr(groupsReferenceType, dwarf.DW_AT_byte_size).Value, nil)
-			newattr(dwh, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(abi.Struct), 0)
+			d.newattr(dwh, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, getattr(groupsReferenceType, dwarf.DW_AT_byte_size).Value, nil)
+			d.newattr(dwh, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(abi.Struct), 0)
 		})
 
 		// Construct table[K,V]
 		dwTable := d.mkinternaltype(ctxt, dwarf.DW_ABRV_STRUCTTYPE, "table", keyName, valName, func(dwh *dwarf.DWDie) {
 			d.copychildren(ctxt, dwh, tableType)
 			d.substitutetype(dwh, "groups", dwGroupsReference)
-			newattr(dwh, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, getattr(tableType, dwarf.DW_AT_byte_size).Value, nil)
-			newattr(dwh, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(abi.Struct), 0)
+			d.newattr(dwh, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, getattr(tableType, dwarf.DW_AT_byte_size).Value, nil)
+			d.newattr(dwh, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(abi.Struct), 0)
 		})
 
 		// Construct map[K,V]
@@ -932,8 +992,8 @@ func (d *dwctxt) synthesizemaptypes(ctxt *Link, die *dwarf.DWDie) {
 			// array, store this as **table[K,V]. i.e., pointer to
 			// the first entry in the array.
 			d.substitutetype(dwh, "dirPtr", d.defptrto(d.defptrto(dwTable)))
-			newattr(dwh, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, getattr(mapType, dwarf.DW_AT_byte_size).Value, nil)
-			newattr(dwh, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(abi.Struct), 0)
+			d.newattr(dwh, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, getattr(mapType, dwarf.DW_AT_byte_size).Value, nil)
+			d.newattr(dwh, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(abi.Struct), 0)
 		})
 
 		// make map type a pointer to map[K,V]
@@ -964,7 +1024,7 @@ func (d *dwctxt) synthesizechantypes(ctxt *Link, die *dwarf.DWDie) {
 		dwss := d.mkinternaltype(ctxt, dwarf.DW_ABRV_STRUCTTYPE, "waitingG", elemname, "", func(dws *dwarf.DWDie) {
 			d.copychildren(ctxt, dws, waitingG)
 			d.substitutetype(dws, "elem", d.defptrto(elemtype))
-			newattr(dws, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, int64(waitingGSize), nil)
+			d.newattr(dws, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, int64(waitingGSize), nil)
 		})
 
 		// waitq<T>
@@ -973,7 +1033,7 @@ func (d *dwctxt) synthesizechantypes(ctxt *Link, die *dwarf.DWDie) {
 			d.copychildren(ctxt, dww, waitq)
 			d.substitutetype(dww, "first", d.defptrto(dwss))
 			d.substitutetype(dww, "last", d.defptrto(dwss))
-			newattr(dww, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, getattr(waitq, dwarf.DW_AT_byte_size).Value, nil)
+			d.newattr(dww, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, getattr(waitq, dwarf.DW_AT_byte_size).Value, nil)
 		})
 
 		// hchan<T>
@@ -981,7 +1041,7 @@ func (d *dwctxt) synthesizechantypes(ctxt *Link, die *dwarf.DWDie) {
 			d.copychildren(ctxt, dwh, hchan)
 			d.substitutetype(dwh, "recvq", dwws)
 			d.substitutetype(dwh, "sendq", dwws)
-			newattr(dwh, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, getattr(hchan, dwarf.DW_AT_byte_size).Value, nil)
+			d.newattr(dwh, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, getattr(hchan, dwarf.DW_AT_byte_size).Value, nil)
 		})
 
 		d.newrefattr(die, dwarf.DW_AT_type, d.defptrto(dwhs))
@@ -1077,12 +1137,12 @@ func (d *dwctxt) synthesizeTrampolineDIEs() {
 		// Include the loader symbol index in the internal DIE symbol name.
 		// Each DIE needs distinct storage in .debug_info.
 		die := d.newdie(unit.DWInfo, dwarf.DW_ABRV_LINKER_TRAMPOLINE, fmt.Sprintf("trampoline.%d", trampoline.sym))
-		newattr(die, dwarf.DW_AT_low_pc, dwarf.DW_CLS_ADDRESS, 0, dwSym(trampoline.sym))
-		newattr(die, dwarf.DW_AT_high_pc, dwarf.DW_CLS_CONSTANT, size, nil)
+		d.newattr(die, dwarf.DW_AT_low_pc, dwarf.DW_CLS_ADDRESS, 0, dwSym(trampoline.sym))
+		d.newattr(die, dwarf.DW_AT_high_pc, dwarf.DW_CLS_CONSTANT, size, nil)
 		// Preserve the exact branch destination. For targets such as the Duff
 		// routines this can be an address inside, rather than at the entry of,
 		// the target subprogram.
-		newattr(die, dwarf.DW_AT_trampoline, dwarf.DW_CLS_ADDRESS, trampoline.addend, dwSym(trampoline.target))
+		d.newattr(die, dwarf.DW_AT_trampoline, dwarf.DW_CLS_ADDRESS, trampoline.addend, dwSym(trampoline.target))
 
 		base := loader.Sym(unit.Textp[0])
 		start := d.ldr.SymValue(trampoline.sym) - d.ldr.SymValue(base)
@@ -1168,7 +1228,10 @@ func (d *dwctxt) importInfoSymbol(dsym loader.Sym) {
 		if r.Type() != objabi.R_DWARFSECREF {
 			continue
 		}
-		rsym := r.Sym()
+		rsym := r.FastSym()
+		if rsym == 0 {
+			rsym = r.Sym()
+		}
 		// If there is an entry for the symbol in our rtmap, then it
 		// means we've processed the type already, and can skip this one.
 		if _, ok := d.rtmap[rsym]; ok {
@@ -1236,26 +1299,39 @@ func expandFile(fname string) string {
 // Also worth noting that the line table prolog allows you to control
 // what items or fields appear in file and die entries (as opposed
 // to the fixed dir/time/size/name format for files in DWARF 4).
+// fastDirBase returns (path.Dir(name), path.Base(name)) without allocation for
+// clean slash-separated paths (the overwhelmingly common case in DWARF file tables).
+func fastDirBase(name string) (dir, base string) {
+	n := len(name)
+	if n > 0 && name[n-1] != '/' && !strings.Contains(name, "//") && !strings.Contains(name, "/.") && (name[0] != '.' || (n > 1 && name[1] != '/' && name[1] != '.')) {
+		i := strings.LastIndexByte(name, '/')
+		if i < 0 {
+			return ".", name
+		}
+		if i == 0 {
+			return "/", name[1:]
+		}
+		return name[:i], name[i+1:]
+	}
+	return path.Dir(name), path.Base(name)
+}
+
 func (d *dwctxt) writeDirFileTables(unit *sym.CompilationUnit, lsu *loader.SymbolBuilder) {
 	type fileDir struct {
 		base string
 		dir  int
 	}
-	dirNums := make(map[string]int)
-	dirs := []string{"."}
+	dirNums := make(map[string]int, 8)
+	dirs := make([]string, 1, 8)
+	dirs[0] = "."
 	dirNums["."] = 0
-	files := []fileDir{}
+	files := make([]fileDir, 0, len(unit.FileTable)+1)
 	if buildcfg.Experiment.Dwarf5 {
-		// Add a dummy zero entry (not used for anything) so as to
-		// ensure that the first useful file index is 1, since that's
-		// the default value of the line table file register).  Note
-		// the "?"; this was originally an empty string, but doing
-		// this triggers crashes in some versions of GDB, see
-		// https://sourceware.org/bugzilla/show_bug.cgi?id=30357 for
-		// the details.
 		files = append(files, fileDir{base: "?", dir: 0})
 	}
 
+	isRuntime := unit.Lib.Pkg == "runtime"
+	estBytes := 32
 	// Preprocess files to collect directories. This assumes that the
 	// file table is already de-duped.
 	for i, name := range unit.FileTable {
@@ -1265,87 +1341,72 @@ func (d *dwctxt) writeDirFileTables(unit *sym.CompilationUnit, lsu *loader.Symbo
 			// filename is quite useful for debugging.
 			name = fmt.Sprintf("<missing>_%d", i)
 		}
-		// Note the use of "path" here and not "filepath". The compiler
-		// hard-codes to use "/" in DWARF paths (even for Windows), so we
-		// want to maintain that here.
-		file := path.Base(name)
-		dir := path.Dir(name)
+		dir, file := fastDirBase(name)
 		dirIdx, ok := dirNums[dir]
 		if !ok && dir != "." {
 			dirIdx = len(dirNums)
 			dirNums[dir] = dirIdx
 			dirs = append(dirs, dir)
+			estBytes += len(dir) + 1
 		}
 		files = append(files, fileDir{base: file, dir: dirIdx})
+		estBytes += len(file) + 4
 
 		// We can't use something that may be dead-code
 		// eliminated from a binary here. proc.go contains
 		// main and the scheduler, so it's not going anywhere.
-		if i := strings.Index(name, "runtime/proc.go"); i >= 0 && unit.Lib.Pkg == "runtime" {
-			d.dwmu.Lock()
-			if gdbscript == "" {
-				k := strings.Index(name, "runtime/proc.go")
-				gdbscript = name[:k] + "runtime/runtime-gdb.py"
+		if isRuntime {
+			if k := strings.Index(name, "runtime/proc.go"); k >= 0 {
+				d.dwmu.Lock()
+				if gdbscript == "" {
+					gdbscript = name[:k] + "runtime/runtime-gdb.py"
+				}
+				d.dwmu.Unlock()
 			}
-			d.dwmu.Unlock()
 		}
 	}
 
-	lsDwsym := dwSym(lsu.Sym())
+	buf := make([]byte, 0, estBytes)
 	if buildcfg.Experiment.Dwarf5 {
-		// Emit DWARF5 directory and file sections. The key added
-		// element here for version 5 is that we emit a small prolog
-		// describing the format of each file/dir entry, then a count
-		// of the entries, then the entries themselves.
-
 		// Dir table first...
-		lsu.AddUint8(1) // directory_entry_format_count
-		// each directory entry is just a single path string.
-		dwarf.Uleb128put(d, lsDwsym, dwarf.DW_LNCT_path)
-		dwarf.Uleb128put(d, lsDwsym, dwarf.DW_FORM_string)
-		// emit count, then dirs
-		dwarf.Uleb128put(d, lsDwsym, int64(len(dirs)))
+		buf = append(buf, 1) // directory_entry_format_count
+		buf = dwarf.AppendUleb128(buf, dwarf.DW_LNCT_path)
+		buf = dwarf.AppendUleb128(buf, dwarf.DW_FORM_string)
+		buf = dwarf.AppendUleb128(buf, uint64(len(dirs)))
 		for k := 0; k < len(dirs); k++ {
-			d.AddString(lsDwsym, dirs[k])
+			buf = append(buf, dirs[k]...)
+			buf = append(buf, 0)
 		}
 
-		// ... now file table.  With DWARF version 5 we put out a
-		// prolog that describes the format of each file entry; our
-		// chosen format is a pair <F,D> where F is the file and D is
-		// the dir index (zero-based).
-		lsu.AddUint8(2) // file_entry_format_count
-		// each file entry is just a file path followed by dir index.
-		dwarf.Uleb128put(d, lsDwsym, dwarf.DW_LNCT_path)
-		dwarf.Uleb128put(d, lsDwsym, dwarf.DW_FORM_string)
-		dwarf.Uleb128put(d, lsDwsym, dwarf.DW_LNCT_directory_index)
-		dwarf.Uleb128put(d, lsDwsym, dwarf.DW_FORM_udata)
-		// emit count, then files
-		dwarf.Uleb128put(d, lsDwsym, int64(len(files)))
+		// ... now file table.
+		buf = append(buf, 2) // file_entry_format_count
+		buf = dwarf.AppendUleb128(buf, dwarf.DW_LNCT_path)
+		buf = dwarf.AppendUleb128(buf, dwarf.DW_FORM_string)
+		buf = dwarf.AppendUleb128(buf, dwarf.DW_LNCT_directory_index)
+		buf = dwarf.AppendUleb128(buf, dwarf.DW_FORM_udata)
+		buf = dwarf.AppendUleb128(buf, uint64(len(files)))
 		for k := 0; k < len(files); k++ {
-			d.AddString(lsDwsym, files[k].base)
-			dwarf.Uleb128put(d, lsDwsym, int64(files[k].dir))
+			buf = append(buf, files[k].base...)
+			buf = append(buf, 0)
+			buf = dwarf.AppendUleb128(buf, uint64(files[k].dir))
 		}
 	} else {
 		// Emit DWARF4 directory and file sections.
-
-		// Dir table first. This just a series of nul terminated
-		// strings, followed by a single zero byte.
 		for k := 1; k < len(dirs); k++ {
-			d.AddString(lsDwsym, dirs[k])
+			buf = append(buf, dirs[k]...)
+			buf = append(buf, 0)
 		}
-		lsu.AddUint8(0) // terminator needed in V4 case.
+		buf = append(buf, 0) // terminator needed in V4 case.
 
-		// File table next. This is a series of
-		// file/dirindex/mtime/length tuples (where dirindex is
-		// 1-based) followed by a single zero byte.
 		for k := 0; k < len(files); k++ {
-			d.AddString(lsDwsym, files[k].base)
-			dwarf.Uleb128put(d, lsDwsym, int64(files[k].dir))
-			lsu.AddUint8(0) // mtime
-			lsu.AddUint8(0) // length
+			buf = append(buf, files[k].base...)
+			buf = append(buf, 0)
+			buf = dwarf.AppendUleb128(buf, uint64(files[k].dir))
+			buf = append(buf, 0, 0) // mtime, length
 		}
-		lsu.AddUint8(0) // terminator
+		buf = append(buf, 0) // terminator
 	}
+	lsu.AddBytes(buf)
 }
 
 // writelines collects up and chains together the symbols needed to
@@ -1571,98 +1632,189 @@ func (d *dwctxt) writeframes(fs loader.Sym) dwarfSecInfo {
 	}
 
 	internalExec := d.linkctxt.BuildMode == BuildModeExe && d.linkctxt.IsInternal()
-	addAddrPlus := loader.GenAddAddrPlusFunc(internalExec)
+	extLink := d.linkctxt.LinkMode == LinkExternal
+	ptrSize := d.arch.PtrSize
+	bo := d.arch.ByteOrder
+	addrFieldSize := 4
+	if isdw64 {
+		addrFieldSize = 8
+	}
 
 	fsu.AddBytes(zeros[:pad])
 
-	var deltaBuf []byte
-	pcsp := obj.NewPCIter(uint32(d.arch.MinLC))
-	for _, s := range d.linkctxt.Textp {
-		fn := s
-		fi := d.ldr.FuncInfo(fn)
-		if !fi.Valid() {
-			continue
-		}
-		fpcsp := d.ldr.Pcsp(s)
-
-		// Emit a FDE, Section 6.4.1.
-		// First build the section contents into a byte buffer.
-		deltaBuf = deltaBuf[:0]
-		if haslr && fi.TopFrame() {
-			// Mark the link register as having an undefined value.
-			// This stops call stack unwinders progressing any further.
-			// TODO: similar mark on non-LR architectures.
-			deltaBuf = append(deltaBuf, dwarf.DW_CFA_undefined)
-			deltaBuf = dwarf.AppendUleb128(deltaBuf, uint64(thearch.Dwarfreglr))
-		}
-
-		for pcsp.Init(d.linkctxt.loader.Data(fpcsp)); !pcsp.Done; pcsp.Next() {
-			nextpc := pcsp.NextPC
-
-			// pciterinit goes up to the end of the function,
-			// but DWARF expects us to stop just before the end.
-			if int64(nextpc) == int64(len(d.ldr.Data(fn))) {
-				nextpc--
-				if nextpc < pcsp.PC {
-					continue
-				}
-			}
-
-			spdelta := int64(pcsp.Value)
-			if !haslr {
-				// Return address has been pushed onto stack.
-				spdelta += retPCSize
-			}
-
-			if haslr && !fi.TopFrame() {
-				// TODO(bryanpkc): This is imprecise. In general, the instruction
-				// that stores the return address to the stack frame is not the
-				// same one that allocates the frame.
-				if pcsp.Value > 0 {
-					// The return address is preserved at (CFA-frame_size)
-					// after a stack frame has been allocated.
-					deltaBuf = append(deltaBuf, dwarf.DW_CFA_offset_extended_sf)
-					deltaBuf = dwarf.AppendUleb128(deltaBuf, uint64(thearch.Dwarfreglr))
-					deltaBuf = dwarf.AppendSleb128(deltaBuf, -spdelta/dataAlignmentFactor)
-				} else {
-					// The return address is restored into the link register
-					// when a stack frame has been de-allocated.
-					deltaBuf = append(deltaBuf, dwarf.DW_CFA_same_value)
-					deltaBuf = dwarf.AppendUleb128(deltaBuf, uint64(thearch.Dwarfreglr))
-				}
-			}
-
-			deltaBuf = appendPCDeltaCFA(d.arch, deltaBuf, int64(nextpc)-int64(pcsp.PC), spdelta)
-		}
-		pad := int(Rnd(int64(len(deltaBuf)), int64(d.arch.PtrSize))) - len(deltaBuf)
-		deltaBuf = append(deltaBuf, zeros[:pad]...)
-
-		// Emit the FDE header, Section 6.4.1.
-		//	4 bytes: length, must be multiple of thearch.ptrsize
-		//	4/8 bytes: Pointer to the CIE above, at offset 0
-		//	ptrsize: initial location
-		//	ptrsize: address range
-
-		fdeLength := uint64(4 + 2*d.arch.PtrSize + len(deltaBuf))
-		if isdw64 {
-			fdeLength += 4 // 4 bytes added for CIE pointer
-		}
-		d.createUnitLength(fsu, fdeLength)
-
-		if d.linkctxt.LinkMode == LinkExternal {
-			d.addDwarfAddrRef(fsu, fs)
-		} else {
-			d.addDwarfAddrField(fsu, 0) // CIE offset
-		}
-		addAddrPlus(fsu, d.arch, s, 0)
-		fsu.AddUintXX(d.arch, uint64(len(d.ldr.Data(fn))), d.arch.PtrSize) // address range
-		fsu.AddBytes(deltaBuf)
-
-		if d.linkctxt.HeadType == objabi.Haix {
-			addDwsectCUSize(".debug_frame", d.ldr.SymPkg(fn), fdeLength+uint64(lengthFieldSize))
-		}
+	type fdeReloc struct {
+		off int32
+		sym loader.Sym
+		typ objabi.RelocType
+		siz uint8
+	}
+	type fdeChunk struct {
+		buf    []byte
+		relocs []fdeReloc
 	}
 
+	buildChunk := func(syms []loader.Sym) fdeChunk {
+		buf := make([]byte, 0, len(syms)*48)
+		var relocs []fdeReloc
+		var deltaBuf []byte
+		pcsp := obj.NewPCIter(uint32(d.arch.MinLC))
+		for _, fn := range syms {
+			fi, fpcsp := d.ldr.FuncInfoAndPcsp(fn)
+			if !fi.Valid() {
+				continue
+			}
+			fnLen := int64(len(d.ldr.Data(fn)))
+			topFrame := haslr && fi.TopFrame()
+
+			deltaBuf = deltaBuf[:0]
+			if topFrame {
+				deltaBuf = append(deltaBuf, dwarf.DW_CFA_undefined)
+				deltaBuf = dwarf.AppendUleb128(deltaBuf, uint64(thearch.Dwarfreglr))
+			}
+
+			for pcsp.Init(d.ldr.Data(fpcsp)); !pcsp.Done; pcsp.Next() {
+				nextpc := pcsp.NextPC
+				if int64(nextpc) == fnLen {
+					nextpc--
+					if nextpc < pcsp.PC {
+						continue
+					}
+				}
+
+				spdelta := int64(pcsp.Value)
+				if !haslr {
+					spdelta += retPCSize
+				}
+
+				if haslr && !topFrame {
+					if pcsp.Value > 0 {
+						deltaBuf = append(deltaBuf, dwarf.DW_CFA_offset_extended_sf)
+						deltaBuf = dwarf.AppendUleb128(deltaBuf, uint64(thearch.Dwarfreglr))
+						deltaBuf = dwarf.AppendSleb128(deltaBuf, -spdelta/dataAlignmentFactor)
+					} else {
+						deltaBuf = append(deltaBuf, dwarf.DW_CFA_same_value)
+						deltaBuf = dwarf.AppendUleb128(deltaBuf, uint64(thearch.Dwarfreglr))
+					}
+				}
+
+				deltaBuf = appendPCDeltaCFA(d.arch, deltaBuf, int64(nextpc)-int64(pcsp.PC), spdelta)
+			}
+			pad := int(Rnd(int64(len(deltaBuf)), int64(ptrSize))) - len(deltaBuf)
+			deltaBuf = append(deltaBuf, zeros[:pad]...)
+
+			fdeLength := uint64(4 + 2*ptrSize + len(deltaBuf))
+			if isdw64 {
+				fdeLength += 4
+			}
+			var ubuf [8]byte
+			if isdw64 {
+				bo.PutUint32(ubuf[:4], 0xffffffff)
+				buf = append(buf, ubuf[:4]...)
+				bo.PutUint64(ubuf[:8], fdeLength)
+				buf = append(buf, ubuf[:8]...)
+			} else {
+				bo.PutUint32(ubuf[:4], uint32(fdeLength))
+				buf = append(buf, ubuf[:4]...)
+			}
+
+			if extLink {
+				relocs = append(relocs, fdeReloc{off: int32(len(buf)), sym: fs, typ: objabi.R_DWARFSECREF, siz: uint8(addrFieldSize)})
+				buf = append(buf, zeros[:addrFieldSize]...)
+			} else if isdw64 {
+				buf = append(buf, zeros[:8]...)
+			} else {
+				buf = append(buf, zeros[:4]...)
+			}
+
+			if internalExec {
+				if v := d.ldr.SymValue(fn); v != 0 {
+					if ptrSize == 8 {
+						bo.PutUint64(ubuf[:8], uint64(v))
+						buf = append(buf, ubuf[:8]...)
+					} else {
+						bo.PutUint32(ubuf[:4], uint32(v))
+						buf = append(buf, ubuf[:4]...)
+					}
+				} else {
+					relocs = append(relocs, fdeReloc{off: int32(len(buf)), sym: fn, typ: objabi.R_ADDR, siz: uint8(ptrSize)})
+					buf = append(buf, zeros[:ptrSize]...)
+				}
+			} else {
+				relocs = append(relocs, fdeReloc{off: int32(len(buf)), sym: fn, typ: objabi.R_ADDR, siz: uint8(ptrSize)})
+				buf = append(buf, zeros[:ptrSize]...)
+			}
+
+			if ptrSize == 8 {
+				bo.PutUint64(ubuf[:8], uint64(fnLen))
+				buf = append(buf, ubuf[:8]...)
+			} else {
+				bo.PutUint32(ubuf[:4], uint32(fnLen))
+				buf = append(buf, ubuf[:4]...)
+			}
+			buf = append(buf, deltaBuf...)
+
+			if d.linkctxt.HeadType == objabi.Haix {
+				addDwsectCUSize(".debug_frame", d.ldr.SymPkg(fn), fdeLength+uint64(lengthFieldSize))
+			}
+		}
+		return fdeChunk{buf: buf, relocs: relocs}
+	}
+
+	textp := d.linkctxt.Textp
+	nworkers := runtime.GOMAXPROCS(0)
+	if nworkers > 8 {
+		nworkers = 8
+	}
+	if len(textp) < 512 || d.linkctxt.HeadType == objabi.Haix || nworkers <= 1 {
+		ch := buildChunk(textp)
+		baseOff := fsu.Size()
+		fsu.AddBytes(ch.buf)
+		for _, r := range ch.relocs {
+			rb, _ := fsu.AddRel(r.typ)
+			rb.SetOff(int32(baseOff) + r.off)
+			rb.SetSiz(r.siz)
+			rb.SetSym(r.sym)
+		}
+	} else {
+		chunks := make([]fdeChunk, nworkers)
+		var wg sync.WaitGroup
+		chunkSize := (len(textp) + nworkers - 1) / nworkers
+		for w := 0; w < nworkers; w++ {
+			lo := w * chunkSize
+			if lo >= len(textp) {
+				break
+			}
+			hi := lo + chunkSize
+			if hi > len(textp) {
+				hi = len(textp)
+			}
+			wg.Add(1)
+			go func(w, lo, hi int) {
+				defer wg.Done()
+				chunks[w] = buildChunk(textp[lo:hi])
+			}(w, lo, hi)
+		}
+		wg.Wait()
+		baseOff := fsu.Size()
+		total := baseOff
+		for i := range chunks {
+			total += int64(len(chunks[i].buf))
+		}
+		fsu.Grow(total)
+		fsu.SetSize(total)
+		dst := fsu.Data()
+		off := baseOff
+		for i := range chunks {
+			copy(dst[off:], chunks[i].buf)
+			for _, r := range chunks[i].relocs {
+				rb, _ := fsu.AddRel(r.typ)
+				rb.SetOff(int32(off) + r.off)
+				rb.SetSiz(r.siz)
+				rb.SetSym(r.sym)
+			}
+			off += int64(len(chunks[i].buf))
+		}
+	}
 	return dwarfSecInfo{syms: []loader.Sym{fs}}
 }
 
@@ -2004,9 +2156,9 @@ func dwarfGenerateDebugInfo(ctxt *Link) {
 		linkctxt: ctxt,
 		ldr:      ctxt.loader,
 		arch:     ctxt.Arch,
-		tmap:     make(map[string]loader.Sym),
-		tdmap:    make(map[loader.Sym]loader.Sym),
-		rtmap:    make(map[loader.Sym]loader.Sym),
+		tmap:     make(map[string]loader.Sym, 4096),
+		tdmap:    make(map[loader.Sym]loader.Sym, 4096),
+		rtmap:    make(map[loader.Sym]loader.Sym, 4096),
 	}
 	d.typeRuntimeEface = d.lookupOrDiag("type:runtime.eface")
 	d.typeRuntimeIface = d.lookupOrDiag("type:runtime.iface")
@@ -2017,7 +2169,7 @@ func dwarfGenerateDebugInfo(ctxt *Link) {
 	}
 
 	// For ctxt.Diagnostic messages.
-	newattr(&dwtypes, dwarf.DW_AT_name, dwarf.DW_CLS_STRING, int64(len("dwtypes")), "dwtypes")
+	d.newattr(&dwtypes, dwarf.DW_AT_name, dwarf.DW_CLS_STRING, int64(len("dwtypes")), "dwtypes")
 
 	// Unspecified type. There are no references to this in the symbol table.
 	d.newdie(&dwtypes, dwarf.DW_ABRV_NULLTYPE, "<unspecified>")
@@ -2025,12 +2177,12 @@ func dwarfGenerateDebugInfo(ctxt *Link) {
 	// Some types that must exist to define other ones (uintptr in particular
 	// is needed for array size)
 	unsafeptrDie := d.mkBuiltinType(ctxt, dwarf.DW_ABRV_BARE_PTRTYPE, "unsafe.Pointer")
-	newattr(unsafeptrDie, dwarf.DW_AT_go_runtime_type, dwarf.DW_CLS_GO_TYPEREF, 0, dwSym(d.lookupOrDiag("type:unsafe.Pointer")))
+	d.newattr(unsafeptrDie, dwarf.DW_AT_go_runtime_type, dwarf.DW_CLS_GO_TYPEREF, 0, dwSym(d.lookupOrDiag("type:unsafe.Pointer")))
 	uintptrDie := d.mkBuiltinType(ctxt, dwarf.DW_ABRV_BASETYPE, "uintptr")
-	newattr(uintptrDie, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_unsigned, 0)
-	newattr(uintptrDie, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, int64(d.arch.PtrSize), 0)
-	newattr(uintptrDie, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(abi.Uintptr), 0)
-	newattr(uintptrDie, dwarf.DW_AT_go_runtime_type, dwarf.DW_CLS_GO_TYPEREF, 0, dwSym(d.lookupOrDiag("type:uintptr")))
+	d.newattr(uintptrDie, dwarf.DW_AT_encoding, dwarf.DW_CLS_CONSTANT, dwarf.DW_ATE_unsigned, 0)
+	d.newattr(uintptrDie, dwarf.DW_AT_byte_size, dwarf.DW_CLS_CONSTANT, int64(d.arch.PtrSize), 0)
+	d.newattr(uintptrDie, dwarf.DW_AT_go_kind, dwarf.DW_CLS_CONSTANT, int64(abi.Uintptr), 0)
+	d.newattr(uintptrDie, dwarf.DW_AT_go_runtime_type, dwarf.DW_CLS_GO_TYPEREF, 0, dwSym(d.lookupOrDiag("type:uintptr")))
 
 	d.uintptrInfoSym = d.mustFind("uintptr")
 
@@ -2066,79 +2218,270 @@ func dwarfGenerateDebugInfo(ctxt *Link) {
 	var dwroot dwarf.DWDie
 	flagVariants := make(map[string]bool)
 
+	// Collect compilation units first so read-only function and global-symbol
+	// DWARF scans can execute in parallel before deterministic DIE creation.
+	compDir := getCompilationDir()
+	baseProducer := "Go cmd/compile " + buildcfg.Version
+	units := make([]*sym.CompilationUnit, 0, len(ctxt.Library))
 	for _, lib := range ctxt.Library {
-
 		consts := d.ldr.Lookup(dwarf.ConstInfoPrefix+lib.Pkg, 0)
 		for _, unit := range lib.Units {
-			// We drop the constants into the first CU.
 			if consts != 0 {
 				unit.Consts = consts
-				d.importInfoSymbol(consts)
 				consts = 0
 			}
-			ctxt.compUnits = append(ctxt.compUnits, unit)
-
-			// We need at least one runtime unit.
+			units = append(units, unit)
 			if unit.Lib.Pkg == "runtime" {
 				ctxt.runtimeCU = unit
 			}
+		}
+	}
 
-			cuabrv := dwarf.DW_ABRV_COMPUNIT
-			if len(unit.Textp) == 0 {
-				cuabrv = dwarf.DW_ABRV_COMPUNIT_TEXTLESS
+	const (
+		dwRefUseType uint8 = iota
+		dwRefAbsFn
+		dwRefType
+	)
+	type dwFuncRef struct {
+		kind uint8
+		rsym loader.Sym // raw reloc target (type or absfn)
+		tsym loader.Sym // resolved "type:..." sym for dwRefType
+	}
+	type cuScanResult struct {
+		funcDIEs  []loader.Sym
+		rangeSyms []loader.Sym
+		refs      []dwFuncRef
+		producer  string
+		peData    string
+		pkgname   string
+	}
+	type dataScanEntry struct {
+		idx    loader.Sym
+		gt     loader.Sym
+		varDIE loader.Sym // 0 means dictionary R_USEIFACE type in gt
+	}
+
+	ncu := len(units)
+	cuScans := make([]cuScanResult, ncu)
+	nDef := d.ldr.NDef()
+	nWorkers := runtime.GOMAXPROCS(0)
+	if nWorkers > 16 {
+		nWorkers = 16
+	}
+	if nWorkers < 1 {
+		nWorkers = 1
+	}
+	nDataChunks := nWorkers * 4
+	if nDef <= 1 {
+		nDataChunks = 0
+	}
+	dataChunks := make([][]dataScanEntry, nDataChunks)
+
+	ldr := d.ldr
+	var wg sync.WaitGroup
+	var nextCU atomic.Int64
+	var nextChunk atomic.Int64
+	wg.Add(nWorkers)
+	for w := 0; w < nWorkers; w++ {
+		go func() {
+			defer wg.Done()
+			// Phase A: read-only per-CU scan of Textp functions & CU metadata.
+			seenTypes := make(map[loader.Sym]loader.Sym, 256)
+			for {
+				ci := int(nextCU.Add(1) - 1)
+				if ci >= ncu {
+					break
+				}
+				unit := units[ci]
+				res := &cuScans[ci]
+				if producerExtra := ldr.Lookup(dwarf.CUInfoPrefix+"producer."+unit.Lib.Pkg, 0); producerExtra != 0 {
+					peData := ldr.Data(producerExtra)
+					if len(peData) > 0 {
+						res.peData = string(peData)
+						res.producer = baseProducer + "; " + res.peData
+					} else {
+						res.producer = baseProducer
+					}
+				} else {
+					res.producer = baseProducer
+				}
+				if pnSymIdx := ldr.Lookup(dwarf.CUInfoPrefix+"packagename."+unit.Lib.Pkg, 0); pnSymIdx != 0 {
+					res.pkgname = string(ldr.Data(pnSymIdx))
+				}
+
+				if len(unit.Textp) == 0 {
+					continue
+				}
+				res.funcDIEs = make([]loader.Sym, 0, len(unit.Textp))
+				res.rangeSyms = make([]loader.Sym, 0, len(unit.Textp)/4)
+				seenInCU := make(map[loader.Sym]struct{}, 64)
+				for _, fnSym := range unit.Textp {
+					infosym, _, rangesym, _ := ldr.GetFuncDwarfAuxSyms(fnSym)
+					if infosym == 0 {
+						continue
+					}
+					res.funcDIEs = append(res.funcDIEs, infosym)
+					if rangesym != 0 {
+						res.rangeSyms = append(res.rangeSyms, rangesym)
+					}
+					drelocs := ldr.Relocs(infosym)
+					for ri := 0; ri < drelocs.Count(); ri++ {
+						r := drelocs.At(ri)
+						rt := r.Type()
+						if rt == objabi.R_USETYPE {
+							rs := r.FastSym()
+							if rs == 0 {
+								rs = r.Sym()
+							}
+							if _, dup := seenInCU[rs]; !dup {
+								seenInCU[rs] = struct{}{}
+								res.refs = append(res.refs, dwFuncRef{kind: dwRefUseType, rsym: rs})
+							}
+							continue
+						}
+						if rt != objabi.R_DWARFSECREF {
+							continue
+						}
+						rsym := r.FastSym()
+						if rsym == 0 {
+							rsym = r.Sym()
+						}
+						rst := ldr.SymType(rsym)
+						if rst == sym.SDWARFABSFCN {
+							if _, dup := seenInCU[rsym]; !dup {
+								seenInCU[rsym] = struct{}{}
+								res.refs = append(res.refs, dwFuncRef{kind: dwRefAbsFn, rsym: rsym})
+							}
+							continue
+						}
+						if rst != sym.SDWARFTYPE && rst != sym.Sxxx {
+							continue
+						}
+						if _, dup := seenInCU[rsym]; dup {
+							continue
+						}
+						seenInCU[rsym] = struct{}{}
+						ts, ok := seenTypes[rsym]
+						if !ok {
+							rsn := ldr.SymName(rsym)
+							ts = ldr.Lookup("type:"+rsn[len(dwarf.InfoPrefix):], 0)
+							seenTypes[rsym] = ts
+						}
+						res.refs = append(res.refs, dwFuncRef{kind: dwRefType, rsym: rsym, tsym: ts})
+					}
+				}
 			}
-			unit.DWInfo = d.newdie(&dwroot, cuabrv, unit.Lib.Pkg)
-			newattr(unit.DWInfo, dwarf.DW_AT_language, dwarf.DW_CLS_CONSTANT, int64(dwarf.DW_LANG_Go), 0)
-			// OS X linker requires compilation dir or absolute path in comp unit name to output debug info.
-			compDir := getCompilationDir()
-			// TODO: Make this be the actual compilation directory, not
-			// the linker directory. If we move CU construction into the
-			// compiler, this should happen naturally.
-			newattr(unit.DWInfo, dwarf.DW_AT_comp_dir, dwarf.DW_CLS_STRING, int64(len(compDir)), compDir)
 
-			var peData []byte
-			if producerExtra := d.ldr.Lookup(dwarf.CUInfoPrefix+"producer."+unit.Lib.Pkg, 0); producerExtra != 0 {
-				peData = d.ldr.Data(producerExtra)
+			// Phase B: read-only scan of all defined data symbols for global vars & dicts.
+			if nDataChunks == 0 {
+				return
 			}
-			producer := "Go cmd/compile " + buildcfg.Version
-			if len(peData) > 0 {
-				// We put a semicolon before the flags to clearly
-				// separate them from the version, which can be long
-				// and have lots of weird things in it in development
-				// versions. We promise not to put a semicolon in the
-				// version, so it should be safe for readers to scan
-				// forward to the semicolon.
-				producer += "; " + string(peData)
-				flagVariants[string(peData)] = true
-			} else {
-				flagVariants[""] = true
+			chunkSize := (nDef - 1 + nDataChunks - 1) / nDataChunks
+			if chunkSize < 1 {
+				chunkSize = 1
 			}
-
-			newattr(unit.DWInfo, dwarf.DW_AT_producer, dwarf.DW_CLS_STRING, int64(len(producer)), producer)
-
-			var pkgname string
-			if pnSymIdx := d.ldr.Lookup(dwarf.CUInfoPrefix+"packagename."+unit.Lib.Pkg, 0); pnSymIdx != 0 {
-				pnsData := d.ldr.Data(pnSymIdx)
-				pkgname = string(pnsData)
+			for {
+				ch := int(nextChunk.Add(1) - 1)
+				if ch >= nDataChunks {
+					break
+				}
+				lo := 1 + ch*chunkSize
+				hi := lo + chunkSize
+				if hi > nDef {
+					hi = nDef
+				}
+				var out []dataScanEntry
+				for idx := loader.Sym(lo); idx < loader.Sym(hi); idx++ {
+					if !ldr.AttrReachable(idx) ||
+						ldr.AttrNotInSymbolTable(idx) ||
+						ldr.SymVersion(idx) >= sym.SymVerStatic {
+						continue
+					}
+					t := ldr.SymType(idx)
+					switch {
+					case t.IsRODATA(), t.IsDATA(), t.IsNOPTRDATA(),
+						t == sym.STYPE, t == sym.SBSS, t == sym.SNOPTRBSS, t == sym.STLSBSS, t == sym.SMODULEDATA:
+						// ok
+					default:
+						continue
+					}
+					gt, varDIE := ldr.VarGoTypeAndDwarfAux(idx)
+					if gt == 0 {
+						if t == sym.SRODATA && ldr.IsDict(idx) {
+							relocs := ldr.Relocs(idx)
+							for i := 0; i < relocs.Count(); i++ {
+								reloc := relocs.At(i)
+								if reloc.Type() == objabi.R_USEIFACE {
+									gt := reloc.FastSym()
+									if gt == 0 {
+										gt = reloc.Sym()
+									}
+									out = append(out, dataScanEntry{idx: idx, gt: gt})
+								}
+							}
+						}
+						continue
+					}
+					if varDIE != 0 {
+						out = append(out, dataScanEntry{idx: idx, gt: gt, varDIE: varDIE})
+					}
+				}
+				dataChunks[ch] = out
 			}
-			newattr(unit.DWInfo, dwarf.DW_AT_go_package_name, dwarf.DW_CLS_STRING, int64(len(pkgname)), pkgname)
+		}()
+	}
+	wg.Wait()
 
-			if buildcfg.Experiment.Dwarf5 && cuabrv == dwarf.DW_ABRV_COMPUNIT {
-				// For DWARF5, the CU die will have an attribute that
-				// points to the offset into the .debug_addr section
-				// that contains the compilation unit's
-				// contributions. Add this attribute now. Note that
-				// we'll later on update the Data field in this attr
-				// once we know the .debug_addr sym for the unit.
-				newattr(unit.DWInfo, dwarf.DW_AT_addr_base, dwarf.DW_CLS_REFERENCE, 0, 0)
+	// Deterministically create CU DIEs, mark function/range DIEs, and define types in exact CU order.
+	for ci, unit := range units {
+		res := &cuScans[ci]
+		if unit.Consts != 0 {
+			d.importInfoSymbol(unit.Consts)
+		}
+		ctxt.compUnits = append(ctxt.compUnits, unit)
+
+		cuabrv := dwarf.DW_ABRV_COMPUNIT
+		if len(unit.Textp) == 0 {
+			cuabrv = dwarf.DW_ABRV_COMPUNIT_TEXTLESS
+		}
+		unit.DWInfo = d.newdie(&dwroot, cuabrv, unit.Lib.Pkg)
+		d.newattr(unit.DWInfo, dwarf.DW_AT_language, dwarf.DW_CLS_CONSTANT, int64(dwarf.DW_LANG_Go), 0)
+		d.newattr(unit.DWInfo, dwarf.DW_AT_comp_dir, dwarf.DW_CLS_STRING, int64(len(compDir)), compDir)
+		flagVariants[res.peData] = true
+		d.newattr(unit.DWInfo, dwarf.DW_AT_producer, dwarf.DW_CLS_STRING, int64(len(res.producer)), res.producer)
+		d.newattr(unit.DWInfo, dwarf.DW_AT_go_package_name, dwarf.DW_CLS_STRING, int64(len(res.pkgname)), res.pkgname)
+		if buildcfg.Experiment.Dwarf5 && cuabrv == dwarf.DW_ABRV_COMPUNIT {
+			d.newattr(unit.DWInfo, dwarf.DW_AT_addr_base, dwarf.DW_CLS_REFERENCE, 0, 0)
+		}
+
+		if len(res.funcDIEs) > 0 {
+			unit.FuncDIEs = append(unit.FuncDIEs, res.funcDIEs...)
+			for _, infosym := range res.funcDIEs {
+				ldr.SetAttrNotInSymbolTable(infosym, true)
+				ldr.SetAttrReachable(infosym, true)
 			}
-
-			// Scan all functions in this compilation unit, create
-			// DIEs for all referenced types, find all referenced
-			// abstract functions, visit range symbols. Note that
-			// Textp has been dead-code-eliminated already.
-			for _, s := range unit.Textp {
-				d.dwarfVisitFunction(s, unit)
+		}
+		if len(res.rangeSyms) > 0 {
+			unit.RangeSyms = append(unit.RangeSyms, res.rangeSyms...)
+			for _, rangesym := range res.rangeSyms {
+				ldr.SetAttrNotInSymbolTable(rangesym, true)
+				ldr.SetAttrReachable(rangesym, true)
+			}
+		}
+		for _, ref := range res.refs {
+			switch ref.kind {
+			case dwRefUseType:
+				d.defgotype(ref.rsym)
+			case dwRefAbsFn:
+				if !ldr.AttrOnList(ref.rsym) {
+					ldr.SetAttrOnList(ref.rsym, true)
+					unit.AbsFnDIEs = append(unit.AbsFnDIEs, ref.rsym)
+					d.importInfoSymbol(ref.rsym)
+				}
+			case dwRefType:
+				if _, ok := d.rtmap[ref.rsym]; !ok {
+					d.defgotype(ref.tsym)
+				}
 			}
 		}
 	}
@@ -2150,60 +2493,16 @@ func dwarfGenerateDebugInfo(ctxt *Link) {
 		checkStrictDups = 1
 	}
 
-	// Make a pass through all data symbols, looking for those
-	// corresponding to reachable, Go-generated, user-visible
-	// global variables. For each global of this sort, locate
-	// the corresponding compiler-generated DIE symbol and tack
-	// it onto the list associated with the unit.
-	// Also looks for dictionary symbols and generates DIE symbols for each
-	// type they reference.
-	for idx := loader.Sym(1); idx < loader.Sym(d.ldr.NDef()); idx++ {
-		if !d.ldr.AttrReachable(idx) ||
-			d.ldr.AttrNotInSymbolTable(idx) ||
-			d.ldr.SymVersion(idx) >= sym.SymVerStatic {
-			continue
-		}
-		t := d.ldr.SymType(idx)
-		switch {
-		case t.IsRODATA(), t.IsDATA(), t.IsNOPTRDATA(),
-			t == sym.STYPE, t == sym.SBSS, t == sym.SNOPTRBSS, t == sym.STLSBSS, t == sym.SMODULEDATA:
-			// ok
-		default:
-			continue
-		}
-		// Skip things with no type, unless it's a dictionary
-		gt := d.ldr.SymGoType(idx)
-		if gt == 0 {
-			if t == sym.SRODATA {
-				if d.ldr.IsDict(idx) {
-					// This is a dictionary, make sure that all types referenced by this dictionary are reachable
-					relocs := d.ldr.Relocs(idx)
-					for i := 0; i < relocs.Count(); i++ {
-						reloc := relocs.At(i)
-						if reloc.Type() == objabi.R_USEIFACE {
-							d.defgotype(reloc.Sym())
-						}
-					}
-				}
+	// Deterministically apply global-variable & dictionary scan results in symbol order.
+	for _, entries := range dataChunks {
+		for _, e := range entries {
+			if e.varDIE == 0 {
+				d.defgotype(e.gt)
+			} else {
+				unit := ldr.SymUnit(e.idx)
+				d.defgotype(e.gt)
+				unit.VarDIEs = append(unit.VarDIEs, e.varDIE)
 			}
-			continue
-		}
-		// Skip file local symbols (this includes static tmps, stack
-		// object symbols, and local symbols in assembler src files).
-		if d.ldr.IsFileLocal(idx) {
-			continue
-		}
-
-		// Find compiler-generated DWARF info sym for global in question,
-		// and tack it onto the appropriate unit.  Note that there are
-		// circumstances under which we can't find the compiler-generated
-		// symbol-- this typically happens as a result of compiler options
-		// (e.g. compile package X with "-dwarf=0").
-		varDIE := d.ldr.GetVarDwarfAuxSym(idx)
-		if varDIE != 0 {
-			unit := d.ldr.SymUnit(idx)
-			d.defgotype(gt)
-			unit.VarDIEs = append(unit.VarDIEs, varDIE)
 		}
 	}
 
@@ -2273,6 +2572,9 @@ func (d *dwctxt) dwUnitPortion(u *sym.CompilationUnit, abbrevsym loader.Sym, us 
 func (d *dwctxt) writedebugaddr(unit *sym.CompilationUnit, debugaddr loader.Sym) {
 	dasu := d.ldr.MakeSymbolUpdater(debugaddr)
 
+	if len(unit.Textp) > 0 && unit.Addrs == nil {
+		unit.Addrs = make(map[sym.LoaderSym]uint32, len(unit.Textp))
+	}
 	var dsyms []loader.Sym
 	for _, s := range unit.Textp {
 		fnSym := s
@@ -2298,7 +2600,10 @@ func (d *dwctxt) writedebugaddr(unit *sym.CompilationUnit, debugaddr loader.Sym)
 				if !r.Type().IsDwTxtAddr() {
 					continue
 				}
-				rsym := r.Sym()
+				rsym := r.FastSym()
+				if rsym == 0 {
+					rsym = r.Sym()
+				}
 				rst := d.ldr.SymType(rsym)
 				// Do some consistency checks.
 				if !rst.IsText() {
@@ -2340,7 +2645,8 @@ func (d *dwctxt) dwarfGenerateDebugSyms() {
 	}
 
 	mkAnonSym := func(kind sym.SymKind) loader.Sym {
-		s := d.ldr.MakeSymbolUpdater(d.ldr.CreateExtSym("", 0))
+		var s loader.SymbolBuilder
+		d.ldr.InitSymbolUpdater(d.ldr.CreateExtSym("", 0), &s)
 		s.SetType(kind)
 		s.SetReachable(true)
 		return s.Sym()
@@ -2551,30 +2857,31 @@ func dwarfaddelfsectionsyms(ctxt *Link) {
 // on the fly. After this, dwarfp will contain a different (new) set of
 // symbols, and sections may have been replaced.
 func dwarfcompress(ctxt *Link) {
-	// compressedSect is a helper type for parallelizing compression.
+	supported := ctxt.IsELF || ctxt.IsWindows() || ctxt.IsDarwin()
+	if !ctxt.compressDWARF || !supported || ctxt.IsExternal() {
+		return
+	}
+	compressed := startDwarfCompress(ctxt)
+	finishDwarfCompress(ctxt, compressed)
+}
+
+func startDwarfCompress(ctxt *Link) [][]byte {
+	sections := make([][]loader.Sym, len(dwarfp))
+	for i := range dwarfp {
+		sections[i] = dwarfp[i].syms
+	}
+	return compressDwarfSections(ctxt, sections)
+}
+
+func finishDwarfCompress(ctxt *Link, compressed [][]byte) {
 	type compressedSect struct {
 		index      int
 		compressed []byte
 		syms       []loader.Sym
 	}
-
-	supported := ctxt.IsELF || ctxt.IsWindows() || ctxt.IsDarwin()
-	if !ctxt.compressDWARF || !supported || ctxt.IsExternal() {
-		return
-	}
-
-	var compressedCount int
-	resChannel := make(chan compressedSect)
+	res := make([]compressedSect, len(dwarfp))
 	for i := range dwarfp {
-		go func(resIndex int, syms []loader.Sym) {
-			resChannel <- compressedSect{resIndex, compressSyms(ctxt, syms), syms}
-		}(compressedCount, dwarfp[i].syms)
-		compressedCount++
-	}
-	res := make([]compressedSect, compressedCount)
-	for ; compressedCount > 0; compressedCount-- {
-		r := <-resChannel
-		res[r.index] = r
+		res[i] = compressedSect{index: i, compressed: compressed[i], syms: dwarfp[i].syms}
 	}
 
 	ldr := ctxt.loader
