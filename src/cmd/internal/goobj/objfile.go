@@ -635,12 +635,14 @@ func (r *Reader) BytesAt(off uint32, len int) []byte {
 }
 
 func (r *Reader) uint64At(off uint32) uint64 {
-	b := r.BytesAt(off, 8)
+	end := int(off) + 8
+	b := r.b[int(off):end]
 	return binary.LittleEndian.Uint64(b)
 }
 
 func (r *Reader) uint32At(off uint32) uint32 {
-	b := r.BytesAt(off, 4)
+	end := int(off) + 4
+	b := r.b[int(off):end]
 	return binary.LittleEndian.Uint32(b)
 }
 
@@ -770,8 +772,8 @@ func (r *Reader) Hash(i uint32) *HashType {
 
 // NReloc returns the number of relocations of the i-th symbol.
 func (r *Reader) NReloc(i uint32) int {
-	relocIdxOff := r.h.Offsets[BlkRelocIdx] + i*4
-	return int(r.uint32At(relocIdxOff+4) - r.uint32At(relocIdxOff))
+	pair := r.uint64At(r.h.Offsets[BlkRelocIdx] + i*4)
+	return int(uint32(pair>>32) - uint32(pair))
 }
 
 // RelocOff returns the offset of the j-th relocation of the i-th symbol.
@@ -789,15 +791,20 @@ func (r *Reader) Reloc(i uint32, j int) *Reloc {
 
 // Relocs returns a pointer to the relocations of the i-th symbol.
 func (r *Reader) Relocs(i uint32) []Reloc {
-	off := r.RelocOff(i, 0)
-	n := r.NReloc(i)
+	pair := binary.LittleEndian.Uint64(r.b[r.h.Offsets[BlkRelocIdx]+i*4:])
+	start := uint32(pair)
+	n := int(uint32(pair>>32) - start)
+	if n == 0 {
+		return nil
+	}
+	off := r.h.Offsets[BlkReloc] + start*uint32(RelocSize)
 	return (*[huge]Reloc)(unsafe.Pointer(&r.b[off]))[:n:n]
 }
 
 // NAux returns the number of aux symbols of the i-th symbol.
 func (r *Reader) NAux(i uint32) int {
-	auxIdxOff := r.h.Offsets[BlkAuxIdx] + i*4
-	return int(r.uint32At(auxIdxOff+4) - r.uint32At(auxIdxOff))
+	pair := r.uint64At(r.h.Offsets[BlkAuxIdx] + i*4)
+	return int(uint32(pair>>32) - uint32(pair))
 }
 
 // AuxOff returns the offset of the j-th aux symbol of the i-th symbol.
@@ -815,8 +822,13 @@ func (r *Reader) Aux(i uint32, j int) *Aux {
 
 // Auxs returns the aux symbols of the i-th symbol.
 func (r *Reader) Auxs(i uint32) []Aux {
-	off := r.AuxOff(i, 0)
-	n := r.NAux(i)
+	pair := binary.LittleEndian.Uint64(r.b[r.h.Offsets[BlkAuxIdx]+i*4:])
+	start := uint32(pair)
+	n := int(uint32(pair>>32) - start)
+	if n == 0 {
+		return nil
+	}
+	off := r.h.Offsets[BlkAux] + start*uint32(AuxSize)
 	return (*[huge]Aux)(unsafe.Pointer(&r.b[off]))[:n:n]
 }
 
@@ -828,26 +840,28 @@ func (r *Reader) DataOff(i uint32) uint32 {
 
 // DataSize returns the size of the i-th symbol's data.
 func (r *Reader) DataSize(i uint32) int {
-	dataIdxOff := r.h.Offsets[BlkDataIdx] + i*4
-	return int(r.uint32At(dataIdxOff+4) - r.uint32At(dataIdxOff))
+	pair := r.uint64At(r.h.Offsets[BlkDataIdx] + i*4)
+	return int(uint32(pair>>32) - uint32(pair))
 }
 
 // Data returns the i-th symbol's data.
 func (r *Reader) Data(i uint32) []byte {
-	dataIdxOff := r.h.Offsets[BlkDataIdx] + i*4
-	base := r.h.Offsets[BlkData]
-	off := r.uint32At(dataIdxOff)
-	end := r.uint32At(dataIdxOff + 4)
-	return r.BytesAt(base+off, int(end-off))
+	pair := binary.LittleEndian.Uint64(r.b[r.h.Offsets[BlkDataIdx]+i*4:])
+	off := uint32(pair)
+	end := uint32(pair >> 32)
+	if off == end {
+		return nil
+	}
+	base := int(r.h.Offsets[BlkData])
+	return r.b[base+int(off) : base+int(end) : base+int(end)]
 }
 
 // DataString returns the i-th symbol's data as a string.
 func (r *Reader) DataString(i uint32) string {
-	dataIdxOff := r.h.Offsets[BlkDataIdx] + i*4
-	base := r.h.Offsets[BlkData]
-	off := r.uint32At(dataIdxOff)
-	end := r.uint32At(dataIdxOff + 4)
-	return r.StringAt(base+off, end-off)
+	pair := r.uint64At(r.h.Offsets[BlkDataIdx] + i*4)
+	off := uint32(pair)
+	end := uint32(pair >> 32)
+	return r.StringAt(r.h.Offsets[BlkData]+off, end-off)
 }
 
 // NRefName returns the number of referenced symbol names.
