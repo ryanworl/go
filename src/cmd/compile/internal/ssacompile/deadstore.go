@@ -478,6 +478,7 @@ func elimUnreadAutos(f *ssa.Func) {
 		}
 
 		// replace store with OpCopy
+		f.DeadCodeClean = false
 		store.SetArgs1(store.MemoryArg())
 		store.Aux = nil
 		store.AuxInt = 0

@@ -178,24 +178,42 @@ func (a *AuxCall) Reg(i *ssaop.RegInfo, c *Config) *ssaop.RegInfo {
 		return a.RegCache
 	}
 
-	k := len(i.Inputs)
+	inRegs := 0
 	for _, p := range a.AbiInfo.InParams() {
-		for _, r := range p.Registers {
-			m := ArchRegForAbiReg(r, c)
-			a.RegCache.Inputs = append(a.RegCache.Inputs, ssaop.InputInfo{Idx: k, Regs: RegMaskAt(ssaop.Register(m))})
-			k++
-		}
+		inRegs += len(p.Registers)
 	}
-	a.RegCache.Inputs = append(a.RegCache.Inputs, i.Inputs...) // These are less constrained, thus should come last
-	k = len(i.Outputs)
+	if inRegs == 0 {
+		a.RegCache.Inputs = i.Inputs
+	} else {
+		inputs := make([]ssaop.InputInfo, 0, inRegs+len(i.Inputs))
+		k := len(i.Inputs)
+		for _, p := range a.AbiInfo.InParams() {
+			for _, r := range p.Registers {
+				m := ArchRegForAbiReg(r, c)
+				inputs = append(inputs, ssaop.InputInfo{Idx: k, Regs: RegMaskAt(ssaop.Register(m))})
+				k++
+			}
+		}
+		a.RegCache.Inputs = append(inputs, i.Inputs...) // These are less constrained, thus should come last
+	}
+	outRegs := 0
 	for _, p := range a.AbiInfo.OutParams() {
-		for _, r := range p.Registers {
-			m := ArchRegForAbiReg(r, c)
-			a.RegCache.Outputs = append(a.RegCache.Outputs, ssaop.OutputInfo{Idx: k, Regs: RegMaskAt(ssaop.Register(m))})
-			k++
-		}
+		outRegs += len(p.Registers)
 	}
-	a.RegCache.Outputs = append(a.RegCache.Outputs, i.Outputs...)
+	if outRegs == 0 {
+		a.RegCache.Outputs = i.Outputs
+	} else {
+		outputs := make([]ssaop.OutputInfo, 0, outRegs+len(i.Outputs))
+		k := len(i.Outputs)
+		for _, p := range a.AbiInfo.OutParams() {
+			for _, r := range p.Registers {
+				m := ArchRegForAbiReg(r, c)
+				outputs = append(outputs, ssaop.OutputInfo{Idx: k, Regs: RegMaskAt(ssaop.Register(m))})
+				k++
+			}
+		}
+		a.RegCache.Outputs = append(outputs, i.Outputs...)
+	}
 	a.RegCache.Clobbers = i.Clobbers
 	return a.RegCache
 }

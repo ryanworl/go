@@ -402,9 +402,19 @@ func buildssa(compiler ssa.Compiler, fn *ir.Func, worker int, isPgoHot bool) (*s
 		s.f.FatalCleanup = htmlWriter.FatalCleanup
 	}
 
-	// Allocate starting values
+	// Allocate starting values, reusing per-worker variable map cache.
+	s.varCache, _ = s.f.Cache.SSAGen.(*varMapCache)
+	if s.varCache == nil {
+		s.varCache = &varMapCache{
+			fwdVars: make(map[ir.Node]*ssa.Value),
+		}
+		s.f.Cache.SSAGen = s.varCache
+	} else {
+		clear(s.varCache.fwdVars)
+	}
 	s.labels = map[string]*ssaLabel{}
-	s.fwdVars = map[ir.Node]*ssa.Value{}
+	s.fwdVars = s.varCache.fwdVars
+	s.defvars = s.varCache.defvars[:0]
 	s.startmem = s.entryNewValue0(ssaop.OpInitMem, types.TypeMem)
 
 	s.hasOpenDefers = base.Flag.N == 0 && s.hasdefer && !s.curfn.OpenCodedDeferDisallowed()
@@ -604,6 +614,7 @@ func buildssa(compiler ssa.Compiler, fn *ir.Func, worker int, isPgoHot bool) (*s
 	}
 
 	s.insertPhis()
+	s.returnVarMaps()
 
 	// Main call to ssa package to compile function
 	compiler.Compile(s.f, htmlWriter)
@@ -1066,7 +1077,8 @@ type state struct {
 	fwdVars map[ir.Node]*ssa.Value
 
 	// all defined variables at the end of each block. Indexed by block ID.
-	defvars []map[ir.Node]*ssa.Value
+	defvars  []map[ir.Node]*ssa.Value
+	varCache *varMapCache
 
 	// addresses of PPARAM and PPARAMOUT variables on the stack.
 	decladdrs map[*ir.Name]*ssa.Value
@@ -1187,14 +1199,61 @@ var (
 	hashVar      = ssaMarker("hash")
 )
 
+type varMapCache struct {
+	freeMaps []map[ir.Node]*ssa.Value
+	fwdVars  map[ir.Node]*ssa.Value
+	defvars  []map[ir.Node]*ssa.Value
+}
+
+func (s *state) allocVarMap() map[ir.Node]*ssa.Value {
+	if c := s.varCache; c != nil && len(c.freeMaps) > 0 {
+		n := len(c.freeMaps) - 1
+		m := c.freeMaps[n]
+		c.freeMaps[n] = nil
+		c.freeMaps = c.freeMaps[:n]
+		return m
+	}
+	return make(map[ir.Node]*ssa.Value)
+}
+
+func (s *state) returnVarMaps() {
+	c := s.varCache
+	if c == nil {
+		return
+	}
+	const maxPooledMaps = 128
+	for i, m := range s.defvars {
+		if m != nil {
+			if len(c.freeMaps) < maxPooledMaps && len(m) <= 32 {
+				clear(m)
+				c.freeMaps = append(c.freeMaps, m)
+			}
+			s.defvars[i] = nil
+		}
+	}
+	if cap(s.defvars) <= 1024 {
+		c.defvars = s.defvars[:0]
+	} else {
+		c.defvars = nil
+	}
+	s.defvars = nil
+	if len(s.fwdVars) > 64 {
+		c.fwdVars = make(map[ir.Node]*ssa.Value)
+	} else {
+		clear(s.fwdVars)
+	}
+}
+
 // startBlock sets the current block we're generating code in to b.
 func (s *state) startBlock(b *ssa.Block) {
 	if s.curBlock != nil {
 		s.Fatalf("starting block %v when block %v has not ended", b, s.curBlock)
 	}
 	s.curBlock = b
-	s.vars = map[ir.Node]*ssa.Value{}
-	clear(s.fwdVars)
+	s.vars = s.allocVarMap()
+	if len(s.fwdVars) > 0 {
+		clear(s.fwdVars)
+	}
 	for len(s.blockStarts) <= int(b.ID) {
 		s.blockStarts = append(s.blockStarts, src.NoXPos)
 	}
@@ -6779,7 +6838,7 @@ func (s *state) variable(n ir.Node, t *types.Type) *ssa.Value {
 	}
 	// Make a FwdRef, which records a value that's live on block input.
 	// We'll find the matching definition as part of insertPhis.
-	v = s.newValue0A(ssaop.OpFwdRef, t, fwdRefAux{N: n})
+	v = s.newValue0A(ssaop.OpFwdRef, t, fwdRefAuxFor(n))
 	s.fwdVars[n] = v
 	if n.Op() == ir.ONAME {
 		s.addNamedValue(n.(*ir.Name), v)
@@ -7215,11 +7274,13 @@ func genssa(htmlWriter ssa.HTMLWriter, f *ssa.Func, pp *objw.Progs) {
 
 		s.bstart[b.ID] = s.pp.Next
 
-		if idx, ok := argLiveBlockMap[b.ID]; ok && idx != argLiveIdx {
-			argLiveIdx = idx
-			p := s.pp.Prog(obj.APCDATA)
-			p.From.SetConst(rtabi.PCDATA_ArgLiveIndex)
-			p.To.SetConst(int64(idx))
+		if argLiveBlockMap != nil {
+			if idx := argLiveBlockMap[b.ID]; idx != argLiveIdx {
+				argLiveIdx = idx
+				p := s.pp.Prog(obj.APCDATA)
+				p.From.SetConst(rtabi.PCDATA_ArgLiveIndex)
+				p.To.SetConst(int64(idx))
+			}
 		}
 
 		// Emit values in block

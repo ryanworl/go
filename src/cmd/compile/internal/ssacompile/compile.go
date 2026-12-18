@@ -108,9 +108,36 @@ func (_ Compiler) Compile(f *ssa.Func, htmlWriter ssa.HTMLWriter) {
 			}
 		}
 
-		tStart := time.Now()
+		needTime := f.Log() || htmlWriter.Enabled() || p.Time || p.Mem
+		var tStart, tEnd time.Time
+		if needTime {
+			tStart = time.Now()
+		}
+		switch p.Name {
+		case "early deadcode", "pre-opt deadcode", "opt deadcode", "gcse deadcode",
+			"decompose deadcode", "generic deadcode", "lowered deadcode for cse",
+			"lowered deadcode", "late deadcode",
+			"checkLower", "check bce", "ptr stats", "loop invariant", "tighten",
+			"early phielim and copyelim", "late phielim and copyelim",
+			"generic cse", "lowered cse", "elim unread autos", "tighten tuple selectors":
+			// Clean or self-tracking pass.
+		default:
+			f.DeadCodeClean = false
+		}
+		switch p.Name {
+		case "early deadcode", "pre-opt deadcode", "opt deadcode", "gcse deadcode",
+			"decompose deadcode", "generic deadcode", "lowered deadcode for cse",
+			"lowered deadcode", "late deadcode",
+			"opt", "middle opt", "late opt", "divisible", "divmod", "lower", "late lower", "decompose builtin",
+			"checkLower", "check bce", "ptr stats", "loop invariant", "tighten":
+			// Preserves or updates f.NoCopies.
+		default:
+			f.NoCopies = false
+		}
 		p.Fn(f)
-		tEnd := time.Now()
+		if needTime {
+			tEnd = time.Now()
+		}
 
 		// Need something less crude than "Log the whole intermediate result".
 		if f.Log() || htmlWriter.Enabled() {

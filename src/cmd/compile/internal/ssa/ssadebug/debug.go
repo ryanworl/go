@@ -144,8 +144,41 @@ func PopulateABIInRegArgOps(f *ssa.Func) {
 	// the debug location analysis will treat that slot as a separate
 	// entity. To achieve this, create a lookup table of existing
 	// slots that is type-insenstitive.
-	sc := newSlotCanonicalizer()
+	hasNamedReg := false
+	for _, inp := range pri.InParams() {
+		if isNamedRegParam(inp) {
+			hasNamedReg = true
+			break
+		}
+	}
+	if !hasNamedReg {
+		hasEntryArgReg := false
+		for _, v := range f.Entry.Values {
+			if v.Op == ssaop.OpArgIntReg || v.Op == ssaop.OpArgFloatReg {
+				hasEntryArgReg = true
+				break
+			} else if v.Op.IsCall() {
+				break
+			}
+		}
+		if !hasEntryArgReg {
+			return
+		}
+	}
+
+	var sc *slotCanonicalizer
+	if cached, ok := f.Cache.SlotCanon.(*slotCanonicalizer); ok && cached != nil {
+		sc = cached
+		clear(sc.slmap)
+		sc.slkeys = sc.slkeys[:1]
+	} else {
+		sc = newSlotCanonicalizer()
+		f.Cache.SlotCanon = sc
+	}
 	for _, sl := range f.Names {
+		if sl.N != nil && sl.N.Class != ir.PPARAM {
+			continue
+		}
 		sc.lookup(sl)
 	}
 

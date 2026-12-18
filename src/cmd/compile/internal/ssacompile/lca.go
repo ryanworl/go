@@ -16,6 +16,11 @@ import (
 
 // lcaRange is a data structure that can compute lowest common ancestor queries
 // in O(n lg n) precomputed space and O(1) time per query.
+type lcaQueueEntry struct {
+	bid ssa.ID // block to work on
+	cid ssa.ID // child we're already working on (0 = haven't started yet)
+}
+
 type lcaRange struct {
 	// Additional information about each block (indexed by block ID).
 	blocks []lcaRangeBlock
@@ -24,6 +29,11 @@ type lcaRange struct {
 	// rangeMin[k][i] contains the ID of the minimum depth block
 	// in the Euler tour from positions i to i+1<<k-1, inclusive.
 	rangeMin [][]ssa.ID
+
+	// Reusable backing buffers.
+	tourBuf []ssa.ID
+	rmqBuf  []ssa.ID
+	qBuf    []lcaQueueEntry
 }
 
 type lcaRangeBlock struct {
@@ -38,8 +48,26 @@ type lcaRangeBlock struct {
 func makeLCArange(f *ssa.Func) *lcaRange {
 	dom := f.Idom()
 
+	var lca *lcaRange
+	if f.Cache != nil {
+		if cached, ok := f.Cache.LCA.(*lcaRange); ok && cached != nil {
+			lca = cached
+		}
+	}
+	if lca == nil {
+		lca = &lcaRange{}
+	}
+
+	nb := f.NumBlocks()
+	if cap(lca.blocks) >= nb {
+		lca.blocks = lca.blocks[:nb]
+		clear(lca.blocks)
+	} else {
+		lca.blocks = make([]lcaRangeBlock, nb)
+	}
+	blocks := lca.blocks
+
 	// Build tree
-	blocks := make([]lcaRangeBlock, f.NumBlocks())
 	for _, b := range f.Blocks {
 		blocks[b.ID].b = b
 		if dom[b.ID] == nil {
@@ -53,12 +81,17 @@ func makeLCArange(f *ssa.Func) *lcaRange {
 
 	// Compute euler tour ordering.
 	// Each reachable block will appear #children+1 times in the tour.
-	tour := make([]ssa.ID, 0, f.NumBlocks()*2-1)
-	type queueEntry struct {
-		bid ssa.ID // block to work on
-		cid ssa.ID // child we're already working on (0 = haven't started yet)
+	maxTour := nb*2 - 1
+	if maxTour < 1 {
+		maxTour = 1
 	}
-	q := []queueEntry{{f.Entry.ID, 0}}
+	if cap(lca.tourBuf) >= maxTour {
+		lca.tourBuf = lca.tourBuf[:0]
+	} else {
+		lca.tourBuf = make([]ssa.ID, 0, maxTour)
+	}
+	tour := lca.tourBuf
+	q := append(lca.qBuf[:0], lcaQueueEntry{f.Entry.ID, 0})
 	for len(q) > 0 {
 		n := len(q) - 1
 		bid := q[n].bid
@@ -80,18 +113,38 @@ func makeLCArange(f *ssa.Func) *lcaRange {
 			cid = blocks[cid].sibling
 		}
 		if cid != 0 {
-			q = append(q, queueEntry{bid, cid}, queueEntry{cid, 0})
+			q = append(q, lcaQueueEntry{bid, cid}, lcaQueueEntry{cid, 0})
 		}
 	}
+	lca.tourBuf = tour
+	lca.qBuf = q[:0]
 
-	// Compute fast range-minimum query data structure
-	rangeMin := make([][]ssa.ID, 0, bits.Len64(uint64(len(tour))))
-	rangeMin = append(rangeMin, tour) // 1-size windows are just the tour itself.
+	// Compute fast range-minimum query data structure in a single flat backing buffer.
+	levels := bits.Len64(uint64(len(tour)))
+	if cap(lca.rangeMin) >= levels {
+		lca.rangeMin = lca.rangeMin[:0]
+	} else {
+		lca.rangeMin = make([][]ssa.ID, 0, levels)
+	}
+	rangeMin := append(lca.rangeMin, tour) // 1-size windows are just the tour itself.
+	totalRMQ := 0
+	for s := 2; s < len(tour); s *= 2 {
+		totalRMQ += len(tour) - s + 1
+	}
+	if cap(lca.rmqBuf) < totalRMQ {
+		lca.rmqBuf = make([]ssa.ID, totalRMQ)
+	}
+	flat := lca.rmqBuf[:totalRMQ]
+	off := 0
 	for logS, s := 1, 2; s < len(tour); logS, s = logS+1, s*2 {
-		r := make([]ssa.ID, len(tour)-s+1)
-		for i := 0; i < len(tour)-s+1; i++ {
-			bid := rangeMin[logS-1][i]
-			bid2 := rangeMin[logS-1][i+s/2]
+		rowLen := len(tour) - s + 1
+		r := flat[off : off+rowLen]
+		off += rowLen
+		prev := rangeMin[logS-1]
+		half := s / 2
+		for i := 0; i < rowLen; i++ {
+			bid := prev[i]
+			bid2 := prev[i+half]
 			if blocks[bid2].depth < blocks[bid].depth {
 				bid = bid2
 			}
@@ -99,8 +152,17 @@ func makeLCArange(f *ssa.Func) *lcaRange {
 		}
 		rangeMin = append(rangeMin, r)
 	}
+	lca.rangeMin = rangeMin
 
-	return &lcaRange{blocks: blocks, rangeMin: rangeMin}
+	// Retain reusable buffers on f.Cache unless this function was huge.
+	if f.Cache != nil {
+		if nb <= 2048 {
+			f.Cache.LCA = lca
+		} else {
+			f.Cache.LCA = nil
+		}
+	}
+	return lca
 }
 
 // find returns the lowest common ancestor of a and b.

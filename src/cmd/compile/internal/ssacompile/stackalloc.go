@@ -15,13 +15,13 @@ import (
 // stackalloc allocates storage in the stack frame for
 // all Values that did not get a register.
 // Returns a map from block ID to the stack values live at the end of that block.
-func stackalloc(f *ssa.Func, spillLive [][]ssa.ID) [][]ssa.ID {
+func stackalloc(f *ssa.Func, spillLive [][]ssa.ID, liveBuf [][]ssa.ID) [][]ssa.ID {
 	if f.Pass.Debug > ssa.StackDebug {
 		fmt.Println("before stackalloc")
 		fmt.Println(f.String())
 	}
 	s := ssa.NewStackAllocState(f)
-	s.Init(f, spillLive)
+	s.InitWithLive(f, spillLive, liveBuf)
 	defer ssa.PutStackAllocState(s)
 
 	s.Stackalloc()

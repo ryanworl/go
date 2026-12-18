@@ -32,7 +32,7 @@ func decomposeBuiltin(f *ssa.Func) {
 	// Decompose other values
 	// Note: Leave dead values because we need to keep the original
 	// values around so the name component resolution below can still work.
-	applyRewrite(f, dec.RewriteBlock, dec.RewriteValue, ssa.LeaveDeadValues)
+	applyRewriteFiltered(f, nil, dec.RewriteValue, &decOpMask, ssa.LeaveDeadValues)
 	if f.Config.RegSize == 4 {
 		applyRewrite(f, dec64.RewriteBlock, dec64.RewriteValue, ssa.LeaveDeadValues)
 	}

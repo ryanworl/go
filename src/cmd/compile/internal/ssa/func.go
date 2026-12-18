@@ -50,6 +50,9 @@ type Func struct {
 	MaxCPUFeatures CPUfeatures // union of all the CPU features in all the blocks.
 
 	Scheduled   bool  // Values in Blocks are in final order
+	DeadCodeClean bool // No unreachable blocks or dead values since last deadcode pass
+	NoCopies      bool // No OpCopy values exist in f (conservative false)
+	valueSlab     []Value
 	Laidout     bool  // Blocks are ordered
 	NoSplit     bool  // true if function is marked as nosplit.  Used by schedule check pass.
 	dumpFileSeq uint8 // the sequence numbers of dump file. (%s_%02d__%s.dump", funcname, dumpFileSeq, phaseName)
@@ -342,7 +345,12 @@ func (f *Func) NewValue(op ssaop.Op, t *types.Type, b *Block, pos src.XPos) *Val
 			v = &f.Cache.values[ID]
 			v.ID = ID
 		} else {
-			v = &Value{ID: ID}
+			if len(f.valueSlab) == 0 {
+				f.valueSlab = make([]Value, 64)
+			}
+			v = &f.valueSlab[0]
+			f.valueSlab = f.valueSlab[1:]
+			v.ID = ID
 		}
 	}
 	v.Op = op
@@ -372,7 +380,12 @@ func (f *Func) NewValueNoBlock(op ssaop.Op, t *types.Type, pos src.XPos) *Value 
 			v = &f.Cache.values[ID]
 			v.ID = ID
 		} else {
-			v = &Value{ID: ID}
+			if len(f.valueSlab) == 0 {
+				f.valueSlab = make([]Value, 64)
+			}
+			v = &f.valueSlab[0]
+			f.valueSlab = f.valueSlab[1:]
+			v.ID = ID
 		}
 	}
 	v.Op = op
@@ -848,7 +861,9 @@ func (f *Func) Idom() []*Block {
 // among the blocks of f.
 func (f *Func) Sdom() SparseTree {
 	if f.cachedSdom == nil {
-		f.cachedSdom = NewSparseTree(f, f.Idom())
+		t := newSparseTreeWithBuf(f, f.Idom(), f.Cache.sdomStore)
+		f.Cache.sdomStore = t
+		f.cachedSdom = t
 	}
 	return f.cachedSdom
 }

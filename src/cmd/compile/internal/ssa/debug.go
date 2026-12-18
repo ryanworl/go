@@ -16,7 +16,7 @@ import (
 	"cmd/internal/obj"
 )
 
-type slotSet = abt.T[*liveSlot]
+type slotSet = abt.T[VarLoc]
 
 type BlockDebug struct {
 	// State at the start and end of the block. These are initialized,
@@ -77,6 +77,9 @@ type DebugState struct {
 	VarParts        map[*ir.Name][]SlotID
 	blockDebug      []BlockDebug
 	pendingSlotLocs []VarLoc
+	abtArena        abt.Arena[VarLoc]
+	blockLocs       []*BlockDebug
+	exprSlab        []byte
 }
 
 var FuncEnd = &Value{
@@ -209,13 +212,13 @@ func (state *StateAtPC) reset(live slotSet) {
 		registers[i] = registers[i][:0]
 	}
 	for it := live.Iterator(); !it.Done(); {
-		k, live := it.Next()
-		slots[k] = live.VarLoc
-		if live.VarLoc.Registers.Empty() {
+		k, loc := it.Next()
+		slots[k] = loc
+		if loc.Registers.Empty() {
 			continue
 		}
 
-		mask := live.VarLoc.Registers
+		mask := loc.Registers
 		for !mask.Empty() {
 			reg := uint8(mask.PickReg())
 			mask = mask.RemoveReg(ssaop.Register(reg))
@@ -266,6 +269,8 @@ func (s *DebugState) Logf(msg string, args ...any) {
 }
 
 func (state *DebugState) InitializeCache(f *Func, numVars, numSlots int) {
+	state.abtArena.Reset()
+	state.exprSlab = nil
 	// One blockDebug per block. Initialized in allocBlock.
 	if cap(state.blockDebug) < f.NumBlocks() {
 		state.blockDebug = make([]BlockDebug, f.NumBlocks())
@@ -297,8 +302,16 @@ func (state *DebugState) InitializeCache(f *Func, numVars, numSlots int) {
 	}
 
 	// A relatively small slice, but used many times as the return from processValue.
-	state.changedVars = NewSparseSet(numVars)
-	state.changedSlots = NewSparseSet(numSlots)
+	if state.changedVars == nil || state.changedVars.cap() < numVars {
+		state.changedVars = NewSparseSet(numVars)
+	} else {
+		state.changedVars.Clear()
+	}
+	if state.changedSlots == nil || state.changedSlots.cap() < numSlots {
+		state.changedSlots = NewSparseSet(numSlots)
+	} else {
+		state.changedSlots.Clear()
+	}
 
 	// A pending entry per user variable, with space to track each of its pieces.
 	numPieces := 0
@@ -369,7 +382,13 @@ func (s *DebugState) stateString(state StateAtPC) string {
 // Liveness walks the function in control flow order, calculating the start
 // and end state of each block.
 func (state *DebugState) Liveness() []*BlockDebug {
-	blockLocs := make([]*BlockDebug, state.F.NumBlocks())
+	if cap(state.blockLocs) < state.F.NumBlocks() {
+		state.blockLocs = make([]*BlockDebug, state.F.NumBlocks())
+	} else {
+		state.blockLocs = state.blockLocs[:state.F.NumBlocks()]
+		clear(state.blockLocs)
+	}
+	blockLocs := state.blockLocs
 	counterTime := int32(1)
 
 	// Reverse postorder: visit a block after as many as possible of its
@@ -462,13 +481,12 @@ func (state *DebugState) Liveness() []*BlockDebug {
 						slotID := SlotID(id)
 						slotLoc := state.currentState.slots[slotID]
 						if slotLoc.absent() {
-							startState.Delete(int32(slotID))
+							startState.DeleteWith(&state.abtArena, int32(slotID))
 							continue
 						}
 						old := startState.Find(int32(slotID)) // do NOT replace existing values
-						if old == nil || old.VarLoc != slotLoc {
-							startState.Insert(int32(slotID),
-								&liveSlot{VarLoc: slotLoc})
+						if old != slotLoc {
+							startState.InsertWith(&state.abtArena, int32(slotID), slotLoc)
 						}
 					}
 					locs.endState = startState
@@ -556,7 +574,7 @@ func (state *DebugState) mergePredecessors(b *Block, blockLocs []*BlockDebug, pr
 		for it := slots.Iterator(); !it.Done(); {
 			k, v := it.Next()
 			m := merged.Find(k)
-			if m == nil || v.VarLoc != m.VarLoc {
+			if v != m {
 				state.changedVars.Add(ID(state.SlotVars[k]))
 			}
 		}
@@ -669,8 +687,7 @@ func (state *DebugState) mergePredecessors(b *Block, blockLocs []*BlockDebug, pr
 	}
 
 	for it := newState.Iterator(); !it.Done(); {
-		k, thisSlot := it.Next()
-		x := thisSlot.VarLoc
+		k, x := it.Next()
 		x0 := x // initial value in newState
 
 		// Intersect this slot with the slot in all the predecessors
@@ -678,12 +695,11 @@ func (state *DebugState) mergePredecessors(b *Block, blockLocs []*BlockDebug, pr
 			if !updating && other.ID == baseID {
 				continue
 			}
-			otherSlot := blockLocs[other.ID].endState.Find(k)
-			if otherSlot == nil {
+			y := blockLocs[other.ID].endState.Find(k)
+			if y.absent() {
 				x = VarLoc{}
 				break
 			}
-			y := otherSlot.VarLoc
 			x = x.intersect(y)
 			if x.absent() {
 				x = VarLoc{}
@@ -695,14 +711,14 @@ func (state *DebugState) mergePredecessors(b *Block, blockLocs []*BlockDebug, pr
 		if x.absent() {
 			if !x0.absent() {
 				blockChanged = true
-				newState.Delete(k)
+				newState.DeleteWith(&state.abtArena, k)
 			}
 			slotLocs[k] = VarLoc{}
 			continue
 		}
 		if x != x0 {
 			blockChanged = true
-			newState.Insert(k, &liveSlot{VarLoc: x})
+			newState.InsertWith(&state.abtArena, k, x)
 		}
 
 		slotLocs[k] = x
@@ -1062,8 +1078,9 @@ func (state *DebugState) writePendingEntry(varID VarID, endBlock, endValue ID) {
 		state.Logf("Add entry for %v: \tb%vv%v-b%vv%v = \t%v\n", state.Vars[varID], pending.startBlock, pending.startValue, endBlock, endValue, strings.Join(partStrs, " "))
 	}
 
-	// Build the DWARF location expression.
-	var expr []byte
+	// Build the DWARF location expression into a stack buffer, then copy into exprSlab.
+	var exprBuf [32]byte
+	expr := exprBuf[:0]
 	for i, slotID := range state.VarSlots[varID] {
 		loc := pending.pieces[i]
 		slot := state.Slots[slotID]
@@ -1093,12 +1110,21 @@ func (state *DebugState) writePendingEntry(varID VarID, endBlock, endValue ID) {
 		}
 	}
 
+	var storedExpr []byte
+	if n := len(expr); n > 0 {
+		if len(state.exprSlab) < n {
+			state.exprSlab = make([]byte, max(64, n))
+		}
+		storedExpr = state.exprSlab[:n:n]
+		copy(storedExpr, expr)
+		state.exprSlab = state.exprSlab[n:]
+	}
 	entry := LocListEntry{
 		StartBlock: pending.startBlock,
 		StartValue: pending.startValue,
 		EndBlock:   endBlock,
 		EndValue:   endValue,
-		Expr:       expr,
+		Expr:       storedExpr,
 	}
 	state.Lists[varID] = append(state.Lists[varID], entry)
 }

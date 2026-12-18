@@ -7,6 +7,7 @@ package ssacompile
 import (
 	"cmd/compile/internal/ssa"
 	"cmd/compile/internal/ssa/block"
+	"cmd/compile/internal/ssa/ssaop"
 	"cmd/internal/src"
 )
 
@@ -21,9 +22,13 @@ func deadcode(f *ssa.Func) {
 	if f.RegAlloc != nil {
 		f.Fatalf("deadcode after regalloc")
 	}
+	if f.DeadCodeClean && (f.Pass == nil || f.Pass.Debug == 0) && !checkEnabled {
+		return
+	}
 
 	// Find reachable blocks.
 	reachable := ssa.ReachableBlocks(f)
+	defer f.Cache.FreeBoolSlice(reachable)
 
 	// Get rid of edges from dead to live code.
 	for _, b := range f.Blocks {
@@ -81,10 +86,10 @@ func deadcode(f *ssa.Func) {
 		} else {
 			f.Names[i] = name
 			i++
-			for k := len(values) - 1; k >= j; k-- {
-				values[k] = nil
+			if j != len(values) {
+				clear(values[j:])
+				f.NamedValues[name] = values[:j]
 			}
-			f.NamedValues[name] = values[:j]
 		}
 	}
 	clear(f.Names[i:])
@@ -92,6 +97,7 @@ func deadcode(f *ssa.Func) {
 
 	pendingLines := f.CachedLineStarts // Holds statement boundaries that need to be moved to a new value/block
 	pendingLines.Clear()
+	hasPending := false
 
 	// Unlink values and conserve statement boundaries
 	for i, b := range f.Blocks {
@@ -104,17 +110,20 @@ func deadcode(f *ssa.Func) {
 				v.ResetArgs()
 				if v.Pos.IsStmt() == src.PosIsStmt && reachable[b.ID] {
 					pendingLines.Set(v.Pos, int32(i)) // TODO could be more than one pos for a line
+					hasPending = true
 				}
 			}
 		}
 	}
 
 	// Find new homes for lost lines -- require earliest in data flow with same line that is also in same block
-	for i := len(order) - 1; i >= 0; i-- {
-		w := order[i]
-		if j, ok := pendingLines.Get(w.Pos); ok && f.Blocks[j] == w.Block {
-			w.Pos = w.Pos.WithIsStmt()
-			pendingLines.Remove(w.Pos)
+	if hasPending {
+		for i := len(order) - 1; i >= 0; i-- {
+			w := order[i]
+			if j, ok := pendingLines.Get(w.Pos); ok && f.Blocks[j] == w.Block {
+				w.Pos = w.Pos.WithIsStmt()
+				pendingLines.Remove(w.Pos)
+			}
 		}
 	}
 
@@ -127,11 +136,15 @@ func deadcode(f *ssa.Func) {
 	})
 
 	// Remove dead values from blocks' value list. Return dead
+	hasCopy := false
 	// values to the allocator.
 	for _, b := range f.Blocks {
 		i := 0
 		for _, v := range b.Values {
 			if live[v.ID] {
+				if v.Op == ssaop.OpCopy {
+					hasCopy = true
+				}
 				b.Values[i] = v
 				i++
 			} else {
@@ -157,4 +170,6 @@ func deadcode(f *ssa.Func) {
 	// zero remainder to help GC
 	clear(f.Blocks[i:])
 	f.Blocks = f.Blocks[:i]
+	f.DeadCodeClean = true
+	f.NoCopies = !hasCopy
 }

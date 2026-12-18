@@ -171,8 +171,10 @@ func cse(f *ssa.Func) {
 
 	// pending holds the values to look at in the next round, and queued marks
 	// the ones already on it. Every value starts there.
-	queued := make([]bool, f.NumValues())
-	pending := make([]*ssa.Value, 0, len(a))
+	queued := f.Cache.AllocBoolSlice(f.NumValues())
+	defer f.Cache.FreeBoolSlice(queued)
+	pending := f.Cache.AllocValueSlice(len(a))[:0]
+	defer func() { f.Cache.FreeValueSlice(pending[:cap(pending)]) }()
 	for _, e := range partition {
 		for _, v := range e {
 			pending = append(pending, v)
@@ -211,14 +213,20 @@ func cse(f *ssa.Func) {
 
 	var keyA, keyB []ssa.ID
 	var runs []int
-	var dirty []*ssa.Value
+	dirty := f.Cache.AllocValueSlice(len(a))[:0]
+	defer func() { f.Cache.FreeValueSlice(dirty[:cap(dirty)]) }()
+	firstRound := true
 	for len(pending) > 0 {
 		dirty, pending = pending, dirty[:0]
 		// Group this round's changed values by the class they sit in, so each
-		// class is handled once.
-		slices.SortFunc(dirty, func(v, w *ssa.Value) int {
-			return cmp.Compare(classIdx[v.ID], classIdx[w.ID])
-		})
+		// class is handled once. Round 1 is already ordered by classIdx.
+		if firstRound {
+			firstRound = false
+		} else {
+			slices.SortFunc(dirty, func(v, w *ssa.Value) int {
+				return cmp.Compare(classIdx[v.ID], classIdx[w.ID])
+			})
+		}
 		for _, v := range dirty {
 			queued[v.ID] = false
 		}
@@ -262,17 +270,32 @@ func cse(f *ssa.Func) {
 			staying := e[:last]
 
 			// Cut the movers into runs of equal key.
-			slices.SortFunc(leaving, func(v, w *ssa.Value) int {
-				return cmpKeys(keyOf(keyA[:0], v), keyOf(keyB[:0], w))
-			})
 			runs = runs[:0]
 			runs = append(runs, 0)
-			keyA = keyOf(keyA, leaving[0])
-			for j := 1; j < len(leaving); j++ {
-				keyB = keyOf(keyB, leaving[j])
-				if cmpKeys(keyA, keyB) != 0 {
-					runs = append(runs, j)
-					keyA = append(keyA[:0], keyB...)
+			switch len(leaving) {
+			case 1:
+				keyA = keyOf(keyA, leaving[0])
+			case 2:
+				keyA = keyOf(keyA, leaving[0])
+				keyB = keyOf(keyB, leaving[1])
+				c := cmpKeys(keyA, keyB)
+				if c > 0 {
+					leaving[0], leaving[1] = leaving[1], leaving[0]
+				}
+				if c != 0 {
+					runs = append(runs, 1)
+				}
+			default:
+				slices.SortFunc(leaving, func(v, w *ssa.Value) int {
+					return cmpKeys(keyOf(keyA[:0], v), keyOf(keyB[:0], w))
+				})
+				keyA = keyOf(keyA, leaving[0])
+				for j := 1; j < len(leaving); j++ {
+					keyB = keyOf(keyB, leaving[j])
+					if cmpKeys(keyA, keyB) != 0 {
+						runs = append(runs, j)
+						keyA = append(keyA[:0], keyB...)
+					}
 				}
 			}
 			runs = append(runs, len(leaving))
@@ -421,6 +444,7 @@ func cse(f *ssa.Func) {
 		for _, v := range b.Values {
 			for i, w := range v.Args {
 				if x := rewrite[w.ID]; x != nil {
+					f.DeadCodeClean = false
 					if w.Pos.IsStmt() == src.PosIsStmt && w.Op != ssaop.OpNilCheck {
 						// about to lose a statement marker, w
 						// w is an input to v; if they're in the same block
@@ -437,6 +461,7 @@ func cse(f *ssa.Func) {
 		}
 		for i, v := range b.ControlValues() {
 			if x := rewrite[v.ID]; x != nil {
+				f.DeadCodeClean = false
 				if v.Op == ssaop.OpNilCheck {
 					// nilcheck pass will remove the nil checks and log
 					// them appropriately, so don't mess with them here.

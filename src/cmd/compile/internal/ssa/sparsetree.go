@@ -14,8 +14,19 @@ import (
 // This has the nice property that for a given tree walk, the source block of all
 // non-retreating edges are visited before their destination block.
 func NewSparseTree(f *Func, parentOf []*Block) SparseTree {
+	return newSparseTreeWithBuf(f, parentOf, nil)
+}
+
+func newSparseTreeWithBuf(f *Func, parentOf []*Block, buf SparseTree) SparseTree {
 	po := f.Postorder()
-	t := make(SparseTree, f.NumBlocks())
+	n := f.NumBlocks()
+	var t SparseTree
+	if cap(buf) >= n {
+		t = buf[:n]
+		clear(t)
+	} else {
+		t = make(SparseTree, n)
+	}
 	for _, b := range po {
 		n := &t[b.ID]
 		if p := parentOf[b.ID]; p != nil {

@@ -77,15 +77,28 @@ func LiveValues(f *Func, reachable []bool) (live []bool, liveOrderStmts []*Value
 		v := q[len(q)-1]
 		q[len(q)-1] = nil
 		q = q[:len(q)-1]
-		for i, x := range v.Args {
-			if v.Op == ssaop.OpPhi && !reachable[v.Block.Preds[i].B.ID] {
-				continue
+		if v.Op == ssaop.OpPhi {
+			preds := v.Block.Preds
+			for i, x := range v.Args {
+				if !reachable[preds[i].B.ID] {
+					continue
+				}
+				if !live[x.ID] {
+					live[x.ID] = true
+					q = append(q, x) // push
+					if x.Pos.IsStmt() != src.PosNotStmt {
+						liveOrderStmts = append(liveOrderStmts, x)
+					}
+				}
 			}
-			if !live[x.ID] {
-				live[x.ID] = true
-				q = append(q, x) // push
-				if x.Pos.IsStmt() != src.PosNotStmt {
-					liveOrderStmts = append(liveOrderStmts, x)
+		} else {
+			for _, x := range v.Args {
+				if !live[x.ID] {
+					live[x.ID] = true
+					q = append(q, x) // push
+					if x.Pos.IsStmt() != src.PosNotStmt {
+						liveOrderStmts = append(liveOrderStmts, x)
+					}
 				}
 			}
 		}
@@ -96,9 +109,10 @@ func LiveValues(f *Func, reachable []bool) (live []bool, liveOrderStmts []*Value
 
 // ReachableBlocks returns the reachable blocks in f.
 func ReachableBlocks(f *Func) []bool {
-	reachable := make([]bool, f.NumBlocks())
+	reachable := f.Cache.AllocBoolSlice(f.NumBlocks())
 	reachable[f.Entry.ID] = true
-	p := make([]*Block, 0, 64) // stack-like worklist
+	var pBuf [64]*Block
+	p := pBuf[:0] // stack-like worklist
 	p = append(p, f.Entry)
 	for len(p) > 0 {
 		// Pop a reachable block

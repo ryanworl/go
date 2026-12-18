@@ -5,117 +5,128 @@
 package ssa
 
 import (
-	"fmt"
-
 	"cmd/internal/src"
 )
 
-// An XPosMap is a map from fileindex and line of src.XPos to int32,
-// implemented sparsely to save space (column and statement status are ignored).
-// The sparse skeleton is constructed once, and then reused by ssa phases
-// that (re)move values with statements attached.
-type XPosMap struct {
-	// A map from file index to maps from line range to integers (block numbers)
-	maps map[int32]*BiasedSparseMap
-	// The next two fields provide a single-item cache for common case of repeated lines from same file.
-	lastIndex int32            // -1 means no entry in cache
-	lastMap   *BiasedSparseMap // map found at maps[lastIndex]
-	// Maps written by Set since the last Clear, possibly repeated.
-	dirty []*BiasedSparseMap
+type xposKey struct {
+	file int32
+	line uint
 }
 
-// NewXPosMap constructs an xposmap valid for inputs which have a file index in the keys of x,
-// and line numbers in the range x[file index].
-// The resulting xposmap will panic if a caller attempts to set or add an XPos not in that range.
+type xposEntry struct {
+	file int32
+	line uint
+	val  int32
+}
+
+// An XPosMap is a map from fileindex and line of src.XPos to int32
+// (column and statement status are ignored).
+type XPosMap struct {
+	entries   []xposEntry
+	inlineBuf [8]xposEntry
+	large     map[xposKey]int32
+}
+
+// NewXPosMap constructs an empty XPosMap.
 func NewXPosMap(x map[int]LineRange) *XPosMap {
-	maps := make(map[int32]*BiasedSparseMap)
-	for i, p := range x {
-		maps[int32(i)] = newBiasedSparseMap(int(p.First), int(p.Last))
-	}
-	return &XPosMap{maps: maps, lastIndex: -1} // zero for the rest is okay
+	return &XPosMap{}
 }
 
 type LineRange struct {
 	First, Last uint32
 }
 
-// Clear removes data from the map but leaves the sparse skeleton.
+// Clear removes all data from the map while retaining storage.
 func (m *XPosMap) Clear() {
-	for _, l := range m.dirty {
-		l.clear()
+	m.entries = m.entries[:0]
+	if len(m.large) > 0 {
+		clear(m.large)
 	}
-	m.dirty = m.dirty[:0]
-	m.lastIndex = -1
-	m.lastMap = nil
-}
-
-// MapFor returns the line range map for a given file index.
-func (m *XPosMap) MapFor(index int32) *BiasedSparseMap {
-	if index == m.lastIndex {
-		return m.lastMap
-	}
-	mf := m.maps[index]
-	m.lastIndex = index
-	m.lastMap = mf
-	return mf
 }
 
 // Set inserts p->v into the map.
-// If p does not fall within the Set of fileindex->lineRange used to construct m, this will panic.
 func (m *XPosMap) Set(p src.XPos, v int32) {
-	s := m.MapFor(p.FileIndex())
-	if s == nil {
-		panic(fmt.Sprintf("xposmap.set(%d), file index not found in map\n", p.FileIndex()))
+	f := p.FileIndex()
+	l := p.Line()
+	if m.large != nil {
+		m.large[xposKey{f, l}] = v
+		return
 	}
-	if s.size() == 0 {
-		m.dirty = append(m.dirty, s)
+	for i := range m.entries {
+		if m.entries[i].file == f && m.entries[i].line == l {
+			m.entries[i].val = v
+			return
+		}
 	}
-	s.set(p.Line(), v)
+	if len(m.entries) < 16 {
+		if m.entries == nil {
+			m.entries = m.inlineBuf[:0]
+		}
+		m.entries = append(m.entries, xposEntry{file: f, line: l, val: v})
+		return
+	}
+	m.large = make(map[xposKey]int32, 32)
+	for _, e := range m.entries {
+		m.large[xposKey{e.file, e.line}] = e.val
+	}
+	m.entries = m.entries[:0]
+	m.large[xposKey{f, l}] = v
 }
 
 // Get returns the int32 associated with the file index and line of p.
 func (m *XPosMap) Get(p src.XPos) (int32, bool) {
-	s := m.MapFor(p.FileIndex())
-	if s == nil {
-		return 0, false
+	f := p.FileIndex()
+	l := p.Line()
+	if m.large != nil {
+		v, ok := m.large[xposKey{f, l}]
+		return v, ok
 	}
-	return s.get(p.Line())
+	for i := range m.entries {
+		if m.entries[i].file == f && m.entries[i].line == l {
+			return m.entries[i].val, true
+		}
+	}
+	return 0, false
 }
 
 // Add adds p to m, treating m as a set instead of as a map.
-// If p does not fall within the set of fileindex->lineRange used to construct m, this will panic.
-// Use clear() in between set/map interpretations of m.
 func (m *XPosMap) Add(p src.XPos) {
 	m.Set(p, 0)
 }
 
-// Contains returns whether the file index and line of p are in m,
-// treating m as a set instead of as a map.
+// Contains returns whether the file index and line of p are in m.
 func (m *XPosMap) Contains(p src.XPos) bool {
-	s := m.MapFor(p.FileIndex())
-	if s == nil {
-		return false
-	}
-	return s.contains(p.Line())
+	_, ok := m.Get(p)
+	return ok
 }
 
-// Remove removes the file index and line for p from m,
-// whether m is currently treated as a map or set.
+// Remove removes the file index and line for p from m.
 func (m *XPosMap) Remove(p src.XPos) {
-	s := m.MapFor(p.FileIndex())
-	if s == nil {
+	f := p.FileIndex()
+	l := p.Line()
+	if m.large != nil {
+		delete(m.large, xposKey{f, l})
 		return
 	}
-	s.remove(p.Line())
+	for i := range m.entries {
+		if m.entries[i].file == f && m.entries[i].line == l {
+			last := len(m.entries) - 1
+			m.entries[i] = m.entries[last]
+			m.entries = m.entries[:last]
+			return
+		}
+	}
 }
 
-// ForeachEntry applies f to each (fileindex, line, value) triple in m.
-func (m *XPosMap) ForeachEntry(f func(j int32, l uint, v int32)) {
-	for j, mm := range m.maps {
-		s := mm.size()
-		for i := 0; i < s; i++ {
-			l, v := mm.getEntry(i)
-			f(j, l, v)
+// ForeachEntry applies fn to each (fileindex, line, value) triple in m.
+func (m *XPosMap) ForeachEntry(fn func(j int32, l uint, v int32)) {
+	if m.large != nil {
+		for k, v := range m.large {
+			fn(k.file, k.line, v)
 		}
+		return
+	}
+	for _, e := range m.entries {
+		fn(e.file, e.line, e.val)
 	}
 }

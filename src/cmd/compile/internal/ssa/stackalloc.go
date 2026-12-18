@@ -30,6 +30,12 @@ func PutStackAllocState(s *StackAllocState) {
 	clear(s.values)
 	clear(s.interfere)
 	clear(s.names)
+	if cap(s.useBlocks) > 32768 {
+		s.useBlocks = nil
+	} else {
+		clear(s.useBlocks)
+		s.useBlocks = s.useBlocks[:0]
+	}
 	s.f.Cache.stackAllocState = s
 	s.f = nil
 	s.Live = nil
@@ -48,6 +54,7 @@ type StackAllocState struct {
 	values    []stackValState
 	interfere [][]ID // interfere[v.id] = values that interfere with v.
 	names     []LocalSlot
+	useBlocks []stackUseBlock // flat linked-list storage for stackValState.useHead
 
 	NArgSlot, // Number of Values sourced to arg slot
 	NNotNeed, // Number of Values not needing a stack slot
@@ -63,16 +70,17 @@ func hasAnyArgOp(v *Value) bool {
 
 type stackUseBlock struct {
 	b       *Block
+	next    int32 // 1-based index into StackAllocState.useBlocks, 0 = end
 	liveout bool
 }
 
 type stackValState struct {
-	typ       *types.Type
-	spill     *Value
-	needSlot  bool
-	isArg     bool
-	defBlock  ID
-	useBlocks []stackUseBlock
+	typ      *types.Type
+	spill    *Value
+	needSlot bool
+	isArg    bool
+	defBlock ID
+	useHead  int32 // 1-based index into StackAllocState.useBlocks, 0 = empty
 }
 
 // addUseBlock adds a block to the set of blocks that uses this value.
@@ -80,21 +88,28 @@ type stackValState struct {
 // block that was appended to the list and duplicates may occur.
 // Because we add values block by block (barring phi-nodes), the number of duplicates is
 // small and we deduplicate as part of the liveness algorithm later anyway.
-func (sv *stackValState) addUseBlock(b *Block, liveout bool) {
-	entry := stackUseBlock{
+func (s *StackAllocState) addUseBlock(sv *stackValState, b *Block, liveout bool) {
+	if sv.useHead != 0 {
+		last := s.useBlocks[sv.useHead-1]
+		if last.b == b && last.liveout == liveout {
+			return
+		}
+	}
+	s.useBlocks = append(s.useBlocks, stackUseBlock{
 		b:       b,
+		next:    sv.useHead,
 		liveout: liveout,
-	}
-	if sv.useBlocks == nil || sv.useBlocks[len(sv.useBlocks)-1] != entry {
-		sv.useBlocks = append(sv.useBlocks, stackUseBlock{
-			b:       b,
-			liveout: liveout,
-		})
-	}
+	})
+	sv.useHead = int32(len(s.useBlocks))
 }
 
 func (s *StackAllocState) Init(f *Func, spillLive [][]ID) {
+	s.InitWithLive(f, spillLive, nil)
+}
+
+func (s *StackAllocState) InitWithLive(f *Func, spillLive [][]ID, liveBuf [][]ID) {
 	s.f = f
+	s.Live = liveBuf
 
 	// Initialize value information.
 	if n := f.NumValues(); cap(s.values) >= n {
@@ -309,7 +324,7 @@ func (s *StackAllocState) computeLive(spillLive [][]ID) {
 	for _, b := range f.Blocks {
 		for _, spillvid := range spillLive[b.ID] {
 			val := &s.values[spillvid]
-			val.addUseBlock(b, true)
+			s.addUseBlock(val, b, true)
 		}
 		for _, v := range b.Values {
 			for i, a := range v.Args {
@@ -321,21 +336,29 @@ func (s *StackAllocState) computeLive(spillLive [][]ID) {
 					forceLiveout = true
 					if spill := val.spill; spill != nil {
 						//TODO: remove?  Subsumed by SpillUse?
-						s.values[spill.ID].addUseBlock(useBlock, true)
+						s.addUseBlock(&s.values[spill.ID], useBlock, true)
 					}
 				}
 				if !val.needSlot {
 					continue
 				}
-				val.addUseBlock(useBlock, forceLiveout)
+				s.addUseBlock(val, useBlock, forceLiveout)
 			}
 		}
 	}
 
-	s.Live = make([][]ID, f.NumBlocks())
+	nb := f.NumBlocks()
+	if cap(s.Live) >= nb {
+		s.Live = s.Live[:nb]
+		for i := range s.Live {
+			s.Live[i] = s.Live[i][:0]
+		}
+	} else {
+		s.Live = make([][]ID, nb)
+	}
 	push := func(bid, vid ID) {
 		l := s.Live[bid]
-		if l == nil || l[len(l)-1] != vid {
+		if len(l) == 0 || l[len(l)-1] != vid {
 			l = append(l, vid)
 			s.Live[bid] = l
 		}
@@ -363,11 +386,13 @@ func (s *StackAllocState) computeLive(spillLive [][]ID) {
 		}
 		seen.Clear()
 		bqueue = bqueue[:0]
-		for _, b := range v.useBlocks {
-			if b.liveout {
-				push(b.b.ID, ID(vid))
+		for idx := v.useHead; idx != 0; {
+			u := s.useBlocks[idx-1]
+			if u.liveout {
+				push(u.b.ID, ID(vid))
 			}
-			bqueue = append(bqueue, b.b)
+			bqueue = append(bqueue, u.b)
+			idx = u.next
 		}
 		for len(bqueue) > 0 {
 			work := bqueue[len(bqueue)-1]
@@ -398,8 +423,17 @@ func (f *Func) GetHome(vid ID) Location {
 }
 
 func (f *Func) SetHome(v *Value, loc Location) {
-	for v.ID >= ID(len(f.RegAlloc)) {
-		f.RegAlloc = append(f.RegAlloc, nil)
+	if v.ID >= ID(len(f.RegAlloc)) {
+		need := max(int(v.ID)+1, f.NumValues())
+		if cap(f.RegAlloc) >= need {
+			oldLen := len(f.RegAlloc)
+			f.RegAlloc = f.RegAlloc[:need]
+			clear(f.RegAlloc[oldLen:])
+		} else {
+			next := make([]Location, need)
+			copy(next, f.RegAlloc)
+			f.RegAlloc = next
+		}
 	}
 	f.RegAlloc[v.ID] = loc
 }

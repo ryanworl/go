@@ -13,9 +13,11 @@ import (
 // copyelim removes all uses of OpCopy values from f.
 // A subsequent deadcode pass is needed to actually remove the copies.
 func copyelim(f *ssa.Func) {
-	phielim(f)
+	if !phielim(f) {
+		return
+	}
+	f.DeadCodeClean = false
 
-	// loop of copyelimValue(v) process has been done in phielim() pass.
 	// Update block control values.
 	for _, b := range f.Blocks {
 		for i, v := range b.ControlValues() {
@@ -102,24 +104,57 @@ func copyelimValue(v *ssa.Value) {
 //	w = phi(v, w, x)
 //
 // and would that be useful?
-func phielim(f *ssa.Func) {
-	for {
-		change := false
-		for _, b := range f.Blocks {
-			for _, v := range b.Values {
-				// This is an early place in SSA where all values are examined.
-				// Rewrite all 0-sized Go values to remove accessors, dereferences, loads, etc.
+func phielim(f *ssa.Func) bool {
+	hasCopy := false
+	var phis []*ssa.Value
+	for _, b := range f.Blocks {
+		for _, v := range b.Values {
+			// This is an early place in SSA where all values are examined.
+			// Rewrite all 0-sized Go values to remove accessors, dereferences, loads, etc.
+			if v.Op != ssaop.OpEmpty {
 				if t := v.Type; (t.IsStruct() || t.IsArray()) && t.Size() == 0 {
 					v.Reset(ssaop.OpEmpty)
+					f.DeadCodeClean = false
 				}
-				// Modify all values so no arg (including args
-				// of OpCopy) is a copy.
-				copyelimValue(v)
-				change = ssa.PhiElimValue(v) || change
+			}
+			if v.Op == ssaop.OpCopy {
+				hasCopy = true
+			} else if v.Op == ssaop.OpPhi {
+				if phis == nil {
+					phis = f.Cache.AllocValueSlice(f.NumValues())[:0]
+				}
+				phis = append(phis, v)
 			}
 		}
-		if !change {
-			break
+	}
+	if len(phis) > 0 {
+		for {
+			change := false
+			for _, v := range phis {
+				if v.Op != ssaop.OpPhi {
+					continue
+				}
+				if hasCopy {
+					copyelimValue(v)
+				}
+				if ssa.PhiElimValue(v) {
+					hasCopy = true
+					change = true
+				}
+			}
+			if !change {
+				break
+			}
+		}
+		f.Cache.FreeValueSlice(phis[:cap(phis)])
+	}
+	if !hasCopy {
+		return false
+	}
+	for _, b := range f.Blocks {
+		for _, v := range b.Values {
+			copyelimValue(v)
 		}
 	}
+	return true
 }

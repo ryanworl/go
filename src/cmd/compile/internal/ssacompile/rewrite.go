@@ -14,10 +14,29 @@ import (
 )
 
 // deadcode indicates whether rewrite should try to remove any values that become dead.
+type rewriteOpMask [256]uint64
+
+func makeRewriteOpMask(ops ...ssaop.Op) rewriteOpMask {
+	var m rewriteOpMask
+	for _, op := range ops {
+		m[op>>6] |= 1 << (op & 63)
+	}
+	return m
+}
+
+func (m *rewriteOpMask) has(op ssaop.Op) bool {
+	return m[op>>6]&(1<<(op&63)) != 0
+}
+
 func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadcode ssa.DeadValueChoice) {
+	applyRewriteFiltered(f, rb, rv, nil, deadcode)
+}
+
+func applyRewriteFiltered(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, mask *rewriteOpMask, deadcode ssa.DeadValueChoice) {
 	// repeat rewrites until we find no more rewrites
 	pendingLines := f.CachedLineStarts // Holds statement boundaries that need to be moved to a new value/block
 	pendingLines.Clear()
+	hasPending := false
 	debug := f.Pass.Debug
 	if debug > 1 {
 		fmt.Printf("%s: rewriting for %s\n", f.Pass.Name, f.Name)
@@ -29,124 +48,180 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 	itersLimit := max(1000, f.NumBlocks(), f.NumValues())
 	var iters int
 	var states map[string]bool
+	hasCopy := !f.NoCopies
+	removeDead := deadcode == ssa.RemoveDeadValues
+	anyChange := false
+	anyDeadChange := false
+	hasInvalid := false
 	for {
-		if debug > 1 {
-			fmt.Printf("%s: iter %d\n", f.Pass.Name, iters)
-		}
 		change := false
 		deadChange := false
-		for _, b := range f.Blocks {
-			var b0 *ssa.Block
-			if debug > 1 {
-				fmt.Printf("%s: start block\n", f.Pass.Name)
-				b0 = new(ssa.Block)
-				*b0 = *b
-				b0.Succs = append([]ssa.Edge{}, b.Succs...) // make a new copy, not aliasing
-			}
-			for i, c := range b.ControlValues() {
-				for c.Op == ssaop.OpCopy {
-					c = c.Args[0]
-					b.ReplaceControl(i, c)
-				}
-			}
-			if rb(b) {
-				change = true
-				if debug > 1 {
-					fmt.Printf("rewriting %s  ->  %s\n", b0.LongString(), b.LongString())
-				}
-			}
-			for j, v := range b.Values {
-				if debug > 1 {
-					fmt.Printf("%s: consider %v\n", f.Pass.Name, v.LongString())
-				}
-				var v0 *ssa.Value
-				if debug > 1 {
-					v0 = new(ssa.Value)
-					*v0 = *v
-					v0.Args = append([]*ssa.Value{}, v.Args...) // make a new copy, not aliasing
-				}
-				if v.Uses == 0 && v.Removeable() {
-					if v.Op != ssaop.OpInvalid && deadcode == ssa.RemoveDeadValues {
-						// Reset any values that are now unused, so that we decrement
-						// the use count of all of its arguments.
-						// Not quite a deadcode pass, because it does not handle cycles.
-						// But it should help Uses==1 rules to fire.
-						v.Reset(ssaop.OpInvalid)
-						deadChange = true
+		nextHasCopy := false
+		if debug <= 1 {
+			for _, b := range f.Blocks {
+				if hasCopy {
+					for i, c := range b.ControlValues() {
+						for c.Op == ssaop.OpCopy {
+							c = c.Args[0]
+							b.ReplaceControl(i, c)
+						}
 					}
-					// No point rewriting values which aren't used.
-					continue
 				}
-
-				vchange := ssa.PhiElimValue(v)
-				if vchange && debug > 1 {
-					fmt.Printf("rewriting %s  ->  %s\n", v0.LongString(), v.LongString())
+				if rb != nil && rb(b) {
+					change = true
 				}
-
-				// Eliminate copy inputs.
-				// If any copy input becomes unused, mark it
-				// as invalid and discard its argument. Repeat
-				// recursively on the discarded argument.
-				// This phase helps remove phantom "dead copy" uses
-				// of a value so that a x.Uses==1 rule condition
-				// fires reliably.
-				for i, a := range v.Args {
-					if a.Op != ssaop.OpCopy {
+				for j, v := range b.Values {
+					op := v.Op
+					if op == ssaop.OpInvalid {
+						hasInvalid = true
 						continue
 					}
-					aa := copySource(a)
-					v.SetArg(i, aa)
-					// If a, a copy, has a line boundary indicator, attempt to find a new value
-					// to hold it.  The first candidate is the value that will replace a (aa),
-					// if it shares the same block and line and is eligible.
-					// The second option is v, which has a as an input.  Because aa is earlier in
-					// the data flow, it is the better choice.
-					if a.Pos.IsStmt() == src.PosIsStmt {
-						if aa.Block == a.Block && aa.Pos.Line() == a.Pos.Line() && aa.Pos.IsStmt() != src.PosNotStmt {
-							aa.Pos = aa.Pos.WithIsStmt()
-						} else if v.Block == a.Block && v.Pos.Line() == a.Pos.Line() && v.Pos.IsStmt() != src.PosNotStmt {
-							v.Pos = v.Pos.WithIsStmt()
-						} else {
-							// Record the lost line and look for a new home after all rewrites are complete.
-							// TODO: it's possible (in FOR loops, in particular) for statement boundaries for the same
-							// line to appear in more than one block, but only one block is stored, so if both end
-							// up here, then one will be lost.
-							pendingLines.Set(a.Pos, int32(a.Block.ID))
+					if v.Uses == 0 && v.Removeable() {
+						if removeDead {
+							v.Reset(ssaop.OpInvalid)
+							deadChange = true
 						}
-						a.Pos = a.Pos.WithNotStmt()
+						continue
 					}
-					vchange = true
-					for a.Uses == 0 {
-						b := a.Args[0]
-						a.Reset(ssaop.OpInvalid)
-						a = b
+					if op == ssaop.OpPhi && ssa.PhiElimValue(v) {
+						change = true
 					}
-				}
-				if vchange && debug > 1 {
-					fmt.Printf("rewriting %s  ->  %s\n", v0.LongString(), v.LongString())
-				}
-
-				// apply rewrite function
-				if rv(v) {
-					vchange = true
-					// If value changed to a poor choice for a statement boundary, move the boundary
-					if v.Pos.IsStmt() == src.PosIsStmt {
-						if k := nextGoodStatementIndex(v, j, b); k != j {
-							v.Pos = v.Pos.WithNotStmt()
-							b.Values[k].Pos = b.Values[k].Pos.WithIsStmt()
+					if hasCopy {
+						for i, a := range v.Args {
+							if a.Op != ssaop.OpCopy {
+								continue
+							}
+							aa := copySource(a)
+							v.SetArg(i, aa)
+							if a.Pos.IsStmt() == src.PosIsStmt {
+								if aa.Block == a.Block && aa.Pos.Line() == a.Pos.Line() && aa.Pos.IsStmt() != src.PosNotStmt {
+									aa.Pos = aa.Pos.WithIsStmt()
+								} else if v.Block == a.Block && v.Pos.Line() == a.Pos.Line() && v.Pos.IsStmt() != src.PosNotStmt {
+									v.Pos = v.Pos.WithIsStmt()
+								} else {
+									pendingLines.Set(a.Pos, int32(a.Block.ID))
+									hasPending = true
+								}
+								a.Pos = a.Pos.WithNotStmt()
+							}
+							change = true
+							for a.Uses == 0 {
+								ab := a.Args[0]
+								a.Reset(ssaop.OpInvalid)
+								a = ab
+							}
 						}
 					}
+					if (mask == nil || mask.has(v.Op)) && rv(v) {
+						change = true
+						if v.Pos.IsStmt() == src.PosIsStmt {
+							if k := nextGoodStatementIndex(v, j, b); k != j {
+								v.Pos = v.Pos.WithNotStmt()
+								b.Values[k].Pos = b.Values[k].Pos.WithIsStmt()
+							}
+						}
+					}
+					if v.Op == ssaop.OpCopy {
+						hasCopy = true
+						nextHasCopy = true
+					}
 				}
-
-				change = change || vchange
-				if vchange && debug > 1 {
-					fmt.Printf("rewriting %s  ->  %s\n", v0.LongString(), v.LongString())
+			}
+		} else {
+			fmt.Printf("%s: iter %d\n", f.Pass.Name, iters)
+			for _, b := range f.Blocks {
+				fmt.Printf("%s: start block\n", f.Pass.Name)
+				b0 := new(ssa.Block)
+				*b0 = *b
+				b0.Succs = append([]ssa.Edge{}, b.Succs...)
+				if hasCopy {
+					for i, c := range b.ControlValues() {
+						for c.Op == ssaop.OpCopy {
+							c = c.Args[0]
+							b.ReplaceControl(i, c)
+						}
+					}
+				}
+				if rb != nil && rb(b) {
+					change = true
+					fmt.Printf("rewriting %s  ->  %s\n", b0.LongString(), b.LongString())
+				}
+				for j, v := range b.Values {
+					fmt.Printf("%s: consider %v\n", f.Pass.Name, v.LongString())
+					v0 := new(ssa.Value)
+					*v0 = *v
+					v0.Args = append([]*ssa.Value{}, v.Args...)
+					if v.Op == ssaop.OpInvalid {
+						hasInvalid = true
+						continue
+					}
+					if v.Uses == 0 && v.Removeable() {
+						if removeDead {
+							v.Reset(ssaop.OpInvalid)
+							deadChange = true
+						}
+						continue
+					}
+					vchange := v.Op == ssaop.OpPhi && ssa.PhiElimValue(v)
+					if vchange {
+						fmt.Printf("rewriting %s  ->  %s\n", v0.LongString(), v.LongString())
+					}
+					if hasCopy {
+						for i, a := range v.Args {
+							if a.Op != ssaop.OpCopy {
+								continue
+							}
+							aa := copySource(a)
+							v.SetArg(i, aa)
+							if a.Pos.IsStmt() == src.PosIsStmt {
+								if aa.Block == a.Block && aa.Pos.Line() == a.Pos.Line() && aa.Pos.IsStmt() != src.PosNotStmt {
+									aa.Pos = aa.Pos.WithIsStmt()
+								} else if v.Block == a.Block && v.Pos.Line() == a.Pos.Line() && v.Pos.IsStmt() != src.PosNotStmt {
+									v.Pos = v.Pos.WithIsStmt()
+								} else {
+									pendingLines.Set(a.Pos, int32(a.Block.ID))
+									hasPending = true
+								}
+								a.Pos = a.Pos.WithNotStmt()
+							}
+							vchange = true
+							for a.Uses == 0 {
+								ab := a.Args[0]
+								a.Reset(ssaop.OpInvalid)
+								a = ab
+							}
+						}
+					}
+					if vchange {
+						fmt.Printf("rewriting %s  ->  %s\n", v0.LongString(), v.LongString())
+					}
+					if rv(v) {
+						vchange = true
+						if v.Pos.IsStmt() == src.PosIsStmt {
+							if k := nextGoodStatementIndex(v, j, b); k != j {
+								v.Pos = v.Pos.WithNotStmt()
+								b.Values[k].Pos = b.Values[k].Pos.WithIsStmt()
+							}
+						}
+					}
+					if v.Op == ssaop.OpCopy {
+						hasCopy = true
+						nextHasCopy = true
+					}
+					change = change || vchange
+					if vchange {
+						fmt.Printf("rewriting %s  ->  %s\n", v0.LongString(), v.LongString())
+					}
 				}
 			}
 		}
 		if !change && !deadChange {
+			f.NoCopies = !nextHasCopy
 			break
 		}
+		anyChange = anyChange || change
+		anyDeadChange = anyDeadChange || deadChange
+		hasCopy = nextHasCopy || change
 		iters++
 		if (iters > itersLimit || debug >= 2) && change {
 			// We've done a suspiciously large number of rewrites (or we're in debug mode).
@@ -173,21 +248,24 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 			states[h] = true
 		}
 	}
-	// remove clobbered values
+	// remove clobbered values (skip scan if nothing changed or became dead)
+	if !anyChange && !anyDeadChange && !hasInvalid {
+		return
+	}
 	for _, b := range f.Blocks {
 		j := 0
 		for i, v := range b.Values {
-			vl := v.Pos
 			if v.Op == ssaop.OpInvalid {
 				if v.Pos.IsStmt() == src.PosIsStmt {
-					pendingLines.Set(vl, int32(b.ID))
+					pendingLines.Set(v.Pos, int32(b.ID))
+					hasPending = true
 				}
 				f.FreeValue(v)
 				continue
 			}
-			if v.Pos.IsStmt() != src.PosNotStmt && !ssa.NotStmtBoundary(v.Op) {
-				if pl, ok := pendingLines.Get(vl); ok && pl == int32(b.ID) {
-					pendingLines.Remove(vl)
+			if hasPending && v.Pos.IsStmt() != src.PosNotStmt && !ssa.NotStmtBoundary(v.Op) {
+				if pl, ok := pendingLines.Get(v.Pos); ok && pl == int32(b.ID) {
+					pendingLines.Remove(v.Pos)
 					v.Pos = v.Pos.WithIsStmt()
 				}
 			}
@@ -196,9 +274,11 @@ func applyRewrite(f *ssa.Func, rb ssa.BlockRewriter, rv ssa.ValueRewriter, deadc
 			}
 			j++
 		}
-		if pl, ok := pendingLines.Get(b.Pos); ok && pl == int32(b.ID) {
-			b.Pos = b.Pos.WithIsStmt()
-			pendingLines.Remove(b.Pos)
+		if hasPending {
+			if pl, ok := pendingLines.Get(b.Pos); ok && pl == int32(b.ID) {
+				b.Pos = b.Pos.WithIsStmt()
+				pendingLines.Remove(b.Pos)
+			}
 		}
 		b.TruncateValues(j)
 	}

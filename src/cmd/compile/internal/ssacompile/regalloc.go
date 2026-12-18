@@ -121,10 +121,18 @@ const (
 // regalloc performs register allocation on f. It sets f.RegAlloc
 // to the resulting allocation.
 func regalloc(f *ssa.Func) {
-	var s regAllocState
+	s, _ := f.Cache.RegAlloc.(*regAllocState)
+	if s == nil {
+		s = new(regAllocState)
+	}
 	s.init(f)
 	s.regalloc(f)
 	s.close()
+	if cap(s.values) <= 4096 && cap(s.live) <= 1024 {
+		f.Cache.RegAlloc = s
+	} else {
+		f.Cache.RegAlloc = nil
+	}
 }
 
 const noRegister ssaop.Register = 255
@@ -285,6 +293,48 @@ type regAllocState struct {
 	// Index of the instruction we're currently working on.
 	// Index is expressed in terms of the pre-regalloc b.Values list.
 	curIdx int
+
+	// Cached architecture-constant register configuration (valid while archConfig == f.Config).
+	archConfig      *ssa.Config
+	baseAllocatable ssaop.RegMask
+
+	// Reusable per-worker buffers across functions.
+	liveBuf          [][]liveInfo
+	desiredBuf       []desiredState
+	endRegsBuf       [][]endReg
+	startRegsBuf     [][]startReg
+	spillLiveBuf     [][]ssa.ID
+	stackLiveBuf     [][]ssa.ID
+	oldSched         []*ssa.Value
+	phis             []*ssa.Value
+	phiRegs          []ssaop.Register
+	args             []*ssa.Value
+	dinfo            []regAllocDentry
+	desiredSecondReg map[ssa.ID][4]ssaop.Register
+	phiPrefs         []desiredState
+	rematIDs         []ssa.ID
+	edge             edgeState
+	edBuf            []contentRecord
+	homedVals        []homedValue
+	valsToHomed      map[idLoc]int
+}
+
+type regAllocDentry struct {
+	out [4]ssaop.Register    // desired output registers
+	in  [3][4]ssaop.Register // desired input registers (for inputs 0,1, and 2)
+}
+
+type homedValue struct {
+	orig        *ssa.Value
+	loc         ssa.Location
+	uses        []useSpec
+	defs        []*ssa.Value
+	forceRename bool
+}
+
+type idLoc struct {
+	id  ssa.ID
+	loc ssa.Location
 }
 
 type endReg struct {
@@ -631,84 +681,98 @@ func isLeaf(f *ssa.Func) bool {
 func (s *regAllocState) init(f *ssa.Func) {
 	s.f = f
 	s.f.RegAlloc = s.f.Cache.Locs[:0]
-	s.registers = f.Config.Registers
-	if nr := len(s.registers); nr == 0 || nr > int(noRegister) || nr > int(unsafe.Sizeof(ssaop.RegMask{})*8) {
-		s.f.Fatalf("bad number of registers: %d", nr)
-	} else {
-		s.numRegs = ssaop.Register(nr)
-	}
-	// Locate SP, SB, and g registers.
-	s.SPReg = noRegister
-	s.SBReg = noRegister
-	s.GReg = noRegister
-	s.ZeroIntReg = noRegister
-	for r := ssaop.Register(0); r < s.numRegs; r++ {
-		switch s.registers[r].String() {
-		case "SP":
-			s.SPReg = r
-		case "SB":
-			s.SBReg = r
-		case "g":
-			s.GReg = r
-		case "ZERO": // TODO: arch-specific?
-			s.ZeroIntReg = r
-		}
-	}
-	// Make sure we found all required registers.
-	switch noRegister {
-	case s.SPReg:
-		s.f.Fatalf("no SP register found")
-	case s.SBReg:
-		s.f.Fatalf("no SB register found")
-	case s.GReg:
-		if f.Config.HasGReg {
-			s.f.Fatalf("no g register found")
-		}
-	}
+	s.sp = 0
+	s.sb = 0
+	s.nospill = ssaop.RegMask{}
+	s.used = ssaop.RegMask{}
+	s.usedSinceBlockStart = ssaop.RegMask{}
+	s.tmpused = ssaop.RegMask{}
+	s.curBlock = nil
+	s.startRegsMask = ssaop.RegMask{}
+	s.doClobber = false
+	s.curIdx = 0
+	s.live = nil
+	s.desired = nil
+	s.loopnest = nil
 
-	// Figure out which registers we're allowed to use.
-	s.allocatable = s.f.Config.GpRegMask.Union(s.f.Config.FpRegMask).Union(s.f.Config.SpecialRegMask).Union(s.f.Config.SimdRegMask).Union(s.f.Config.SimdMaskReg)
-	s.allocatable = s.allocatable.RemoveReg(s.SPReg)
-	s.allocatable = s.allocatable.RemoveReg(s.SBReg)
-	if s.f.Config.HasGReg {
-		s.allocatable = s.allocatable.RemoveReg(s.GReg)
+	if s.archConfig != f.Config {
+		s.archConfig = f.Config
+		s.registers = f.Config.Registers
+		if nr := len(s.registers); nr == 0 || nr > int(noRegister) || nr > int(unsafe.Sizeof(ssaop.RegMask{})*8) {
+			s.f.Fatalf("bad number of registers: %d", nr)
+		} else {
+			s.numRegs = ssaop.Register(nr)
+		}
+		// Locate SP, SB, and g registers.
+		s.SPReg = noRegister
+		s.SBReg = noRegister
+		s.GReg = noRegister
+		s.ZeroIntReg = noRegister
+		for r := ssaop.Register(0); r < s.numRegs; r++ {
+			switch s.registers[r].String() {
+			case "SP":
+				s.SPReg = r
+			case "SB":
+				s.SBReg = r
+			case "g":
+				s.GReg = r
+			case "ZERO": // TODO: arch-specific?
+				s.ZeroIntReg = r
+			}
+		}
+		// Make sure we found all required registers.
+		switch noRegister {
+		case s.SPReg:
+			s.f.Fatalf("no SP register found")
+		case s.SBReg:
+			s.f.Fatalf("no SB register found")
+		case s.GReg:
+			if f.Config.HasGReg {
+				s.f.Fatalf("no g register found")
+			}
+		}
+
+		// Figure out which registers we're allowed to use.
+		alloc := s.f.Config.GpRegMask.Union(s.f.Config.FpRegMask).Union(s.f.Config.SpecialRegMask).Union(s.f.Config.SimdRegMask).Union(s.f.Config.SimdMaskReg)
+		alloc = alloc.RemoveReg(s.SPReg)
+		alloc = alloc.RemoveReg(s.SBReg)
+		if s.f.Config.HasGReg {
+			alloc = alloc.RemoveReg(s.GReg)
+		}
+		if s.ZeroIntReg != noRegister {
+			alloc = alloc.RemoveReg(s.ZeroIntReg)
+		}
+		if buildcfg.FramePointerEnabled && s.f.Config.FPReg >= 0 {
+			alloc = alloc.RemoveReg(ssaop.Register(s.f.Config.FPReg))
+		}
+		if s.f.Config.Ctxt.Flag_dynlink {
+			switch s.f.Config.Arch {
+			case "386":
+				// nothing to do.
+			case "amd64":
+				alloc = alloc.RemoveReg(15) // R15
+			case "arm":
+				alloc = alloc.RemoveReg(9) // R9
+			case "arm64", "loong64", "ppc64", "ppc64le", "riscv64":
+				// nothing to do
+			case "s390x":
+				alloc = alloc.RemoveReg(11) // R11
+			default:
+				s.f.Fe.Fatalf(src.NoXPos, "arch %s not implemented", s.f.Config.Arch)
+			}
+		}
+		s.baseAllocatable = alloc
+		if cap(s.regs) < int(s.numRegs) {
+			s.regs = make([]regState, s.numRegs)
+		} else {
+			s.regs = s.regs[:s.numRegs]
+		}
 	}
-	if s.ZeroIntReg != noRegister {
-		s.allocatable = s.allocatable.RemoveReg(s.ZeroIntReg)
-	}
-	if buildcfg.FramePointerEnabled && s.f.Config.FPReg >= 0 {
-		s.allocatable = s.allocatable.RemoveReg(ssaop.Register(s.f.Config.FPReg))
-	}
+	s.allocatable = s.baseAllocatable
 	if s.f.Config.LinkReg != -1 {
 		if isLeaf(f) {
 			// Leaf functions don't save/restore the link register.
 			s.allocatable = s.allocatable.RemoveReg(ssaop.Register(s.f.Config.LinkReg))
-		}
-	}
-	if s.f.Config.Ctxt.Flag_dynlink {
-		switch s.f.Config.Arch {
-		case "386":
-			// nothing to do.
-			// Note that for Flag_shared (position independent code)
-			// we do need to be careful, but that carefulness is hidden
-			// in the rewrite rules so we always have a free register
-			// available for global load/stores. See _gen/386.rules (search for Flag_shared).
-		case "amd64":
-			s.allocatable = s.allocatable.RemoveReg(15) // R15
-		case "arm":
-			s.allocatable = s.allocatable.RemoveReg(9) // R9
-		case "arm64":
-			// nothing to do
-		case "loong64": // R2 (aka TP) already reserved.
-			// nothing to do
-		case "ppc64", "ppc64le": // R2 already reserved.
-			// nothing to do
-		case "riscv64": // X3 (aka GP) and X4 (aka TP) already reserved.
-			// nothing to do
-		case "s390x":
-			s.allocatable = s.allocatable.RemoveReg(11) // R11
-		default:
-			s.f.Fe.Fatalf(src.NoXPos, "arch %s not implemented", s.f.Config.Arch)
 		}
 	}
 
@@ -719,12 +783,13 @@ func (s *regAllocState) init(f *ssa.Func) {
 
 	// Compute block order. This array allows us to distinguish forward edges
 	// from backward edges and compute how far they go.
-	s.blockOrder = make([]int32, f.NumBlocks())
+	nb := f.NumBlocks()
+	s.blockOrder = f.Cache.AllocInt32Slice(nb)
 	for i, b := range s.visitOrder {
 		s.blockOrder[b.ID] = int32(i)
 	}
 
-	s.regs = make([]regState, s.numRegs)
+	clear(s.regs)
 	nv := f.NumValues()
 	if cap(s.f.Cache.RegallocValues) >= nv {
 		s.f.Cache.RegallocValues = s.f.Cache.RegallocValues[:nv]
@@ -746,9 +811,23 @@ func (s *regAllocState) init(f *ssa.Func) {
 	}
 	s.computeLive()
 
-	s.endRegs = make([][]endReg, f.NumBlocks())
-	s.startRegs = make([][]startReg, f.NumBlocks())
-	s.spillLive = make([][]ssa.ID, f.NumBlocks())
+	if cap(s.endRegsBuf) < nb {
+		s.endRegsBuf = make([][]endReg, nb)
+	}
+	s.endRegs = s.endRegsBuf[:nb]
+	if cap(s.startRegsBuf) < nb {
+		s.startRegsBuf = make([][]startReg, nb)
+	}
+	s.startRegs = s.startRegsBuf[:nb]
+	if cap(s.spillLiveBuf) < nb {
+		s.spillLiveBuf = make([][]ssa.ID, nb)
+	}
+	s.spillLive = s.spillLiveBuf[:nb]
+	for i := 0; i < nb; i++ {
+		s.endRegs[i] = s.endRegs[i][:0]
+		s.startRegs[i] = s.startRegs[i][:0]
+		s.spillLive[i] = s.spillLive[i][:0]
+	}
 	s.sdom = f.Sdom()
 
 	// wasm: Mark instructions that can be optimized to have their values only on the WebAssembly stack.
@@ -797,6 +876,35 @@ func (s *regAllocState) init(f *ssa.Func) {
 
 func (s *regAllocState) close() {
 	s.f.Cache.FreeValueSlice(s.orig)
+	s.f.Cache.FreeInt32Slice(s.blockOrder)
+	clear(s.regs)
+	for i := range s.endRegs {
+		clear(s.endRegs[i])
+		s.endRegs[i] = s.endRegs[i][:0]
+	}
+	for i := range s.startRegs {
+		clear(s.startRegs[i])
+		s.startRegs[i] = s.startRegs[i][:0]
+	}
+	clear(s.oldSched)
+	s.oldSched = s.oldSched[:0]
+	clear(s.phis)
+	s.phis = s.phis[:0]
+	clear(s.args)
+	s.args = s.args[:0]
+	s.f = nil
+	s.orig = nil
+	s.blockOrder = nil
+	s.sdom = nil
+	s.loopnest = nil
+	s.visitOrder = nil
+	s.curBlock = nil
+	s.values = nil
+	s.live = nil
+	s.desired = nil
+	s.endRegs = nil
+	s.startRegs = nil
+	s.spillLive = nil
 }
 
 // Adds a use record for id at distance dist from the start of the block.
@@ -955,21 +1063,28 @@ var tmpVal ssa.Value
 func (s *regAllocState) regalloc(f *ssa.Func) {
 	regValLiveSet := f.NewSparseSet(f.NumValues()) // set of values that may be live in register
 	defer f.RetSparseSet(regValLiveSet)
-	var oldSched []*ssa.Value
-	var phis []*ssa.Value
-	var phiRegs []ssaop.Register
-	var args []*ssa.Value
+	oldSched := s.oldSched[:0]
+	phis := s.phis[:0]
+	phiRegs := s.phiRegs[:0]
+	args := s.args[:0]
 
 	// Data structure used for computing desired registers.
 	var desired desiredState
-	desiredSecondReg := map[ssa.ID][4]ssaop.Register{} // desired register allocation for 2nd part of a tuple
+	if s.desiredSecondReg == nil {
+		s.desiredSecondReg = map[ssa.ID][4]ssaop.Register{}
+	}
+	desiredSecondReg := s.desiredSecondReg
 
 	// Desired registers for inputs & outputs for each instruction in the block.
-	type dentry struct {
-		out [4]ssaop.Register    // desired output registers
-		in  [3][4]ssaop.Register // desired input registers (for inputs 0,1, and 2)
-	}
-	var dinfo []dentry
+	dinfo := s.dinfo[:0]
+	defer func() {
+		s.oldSched = oldSched[:0]
+		s.phis = phis[:0]
+		s.phiRegs = phiRegs[:0]
+		s.args = args[:0]
+		s.dinfo = dinfo[:0]
+		clear(desiredSecondReg)
+	}()
 
 	if f.Entry != f.Blocks[0] {
 		f.Fatalf("entry block must be first")
@@ -1314,8 +1429,7 @@ func (s *regAllocState) regalloc(f *ssa.Func) {
 				regList = append(regList, startReg{r, v, s.regs[r].c, s.values[v.ID].Uses.Pos})
 				s.startRegsMask = s.startRegsMask.AddReg(r)
 			}
-			s.startRegs[b.ID] = make([]startReg, len(regList))
-			copy(s.startRegs[b.ID], regList)
+			s.startRegs[b.ID] = append(s.startRegs[b.ID][:0], regList...)
 
 			if s.f.Pass.Debug > ssa.RegDebug {
 				fmt.Printf("after phis\n")
@@ -1333,7 +1447,7 @@ func (s *regAllocState) regalloc(f *ssa.Func) {
 
 		// Allocate space to record the desired registers for each value.
 		if l := len(oldSched); cap(dinfo) < l {
-			dinfo = make([]dentry, l)
+			dinfo = make([]regAllocDentry, l)
 		} else {
 			dinfo = dinfo[:l]
 			clear(dinfo)
@@ -2089,7 +2203,10 @@ func (s *regAllocState) regalloc(f *ssa.Func) {
 			}
 			k++
 		}
-		regList := make([]endReg, 0, k)
+		regList := s.endRegs[b.ID][:0]
+		if cap(regList) < k {
+			regList = make([]endReg, 0, k)
+		}
 		for r := ssaop.Register(0); r < s.numRegs; r++ {
 			v := s.regs[r].v
 			if v == nil {
@@ -2163,14 +2280,17 @@ func (s *regAllocState) regalloc(f *ssa.Func) {
 		// This must be done before placing spills, which will look at
 		// startRegs to decide if a block is a valid block for a spill.
 		if c := countRegs(s.startRegsMask); c != len(s.startRegs[b.ID]) {
-			regs := make([]startReg, 0, c)
-			for _, sr := range s.startRegs[b.ID] {
+			regs := s.startRegs[b.ID]
+			n := 0
+			for _, sr := range regs {
 				if !s.startRegsMask.HasReg(sr.r) {
 					continue
 				}
-				regs = append(regs, sr)
+				regs[n] = sr
+				n++
 			}
-			s.startRegs[b.ID] = regs
+			clear(regs[n:])
+			s.startRegs[b.ID] = regs[:n]
 		}
 	}
 
@@ -2179,7 +2299,8 @@ func (s *regAllocState) regalloc(f *ssa.Func) {
 
 	// Anything that didn't get a register gets a stack location here.
 	// (StoreReg, stack-based phis, inputs, ...)
-	stacklive := stackalloc(s.f, s.spillLive)
+	stacklive := stackalloc(s.f, s.spillLive, s.stackLiveBuf)
+	s.stackLiveBuf = stacklive
 
 	// Fix up all merge edges.
 	s.shuffle(stacklive)
@@ -2345,16 +2466,60 @@ func (s *regAllocState) placeSpills() {
 
 // shuffle fixes up all the merge edges (those going into blocks of indegree > 1).
 func (s *regAllocState) shuffle(stacklive [][]ssa.ID) {
-	var e edgeState
+	e := &s.edge
 	e.s = s
-	e.cache = map[ssa.ID][]*ssa.Value{}
-	e.contents = map[ssa.Location]contentRecord{}
+	e.p = nil
+	e.b = nil
+	nv := len(s.values)
+	if cap(e.cache) >= nv {
+		e.cache = e.cache[:nv]
+	} else {
+		e.cache = make([]edgeCacheSlot, nv)
+	}
+	nr := len(s.registers)
+	if cap(e.regContents) >= nr {
+		e.regContents = e.regContents[:nr]
+		clear(e.regContents)
+	} else {
+		e.regContents = make([]contentRecord, nr)
+	}
+	if e.stackContents == nil {
+		e.stackContents = map[ssa.Location]contentRecord{}
+		e.exposedDownward = make(map[*ssa.Value]contentRecord)
+	} else {
+		if len(e.stackContents) > 0 {
+			clear(e.stackContents)
+		}
+		if len(e.exposedDownward) > 0 {
+			clear(e.exposedDownward)
+		}
+	}
+	defer func() {
+		e.p = nil
+		e.b = nil
+		for _, vid := range e.cachedVals {
+			slot := &e.cache[vid]
+			clear(slot.s)
+			slot.s = nil
+		}
+		e.cachedVals = e.cachedVals[:0]
+		clear(e.regContents)
+		if len(e.stackContents) > 0 {
+			clear(e.stackContents)
+		}
+		if len(e.exposedDownward) > 0 {
+			clear(e.exposedDownward)
+		}
+		clear(e.destinations)
+		e.destinations = e.destinations[:0]
+		clear(e.extra)
+		e.extra = e.extra[:0]
+	}()
 	if s.f.Pass.Debug > ssa.RegDebug {
 		fmt.Printf("shuffle %s\n", s.f.Name)
 		fmt.Println(s.f.String())
 	}
 
-	e.exposedDownward = make(map[*ssa.Value]contentRecord)
 	for _, b := range s.visitOrder {
 		switch len(b.Preds) {
 		case 0:
@@ -2379,17 +2544,20 @@ func (s *regAllocState) shuffle(stacklive [][]ssa.ID) {
 		}
 	}
 
-	ed := make([]contentRecord, 0, len(e.exposedDownward))
-	for _, f := range e.exposedDownward {
-		ed = append(ed, f)
+	if len(e.exposedDownward) > 0 {
+		ed := s.edBuf[:0]
+		for _, f := range e.exposedDownward {
+			ed = append(ed, f)
+		}
+		// for repeatable builds
+		// TODO(dmo): we can probably avoid this, visit order is consistent
+		slices.SortFunc(ed, func(a, b contentRecord) int {
+			return cmp.Or(cmp.Compare(a.vid, b.vid), cmp.Compare(a.c.ID, b.c.ID))
+		})
+		e.reestablishSSA(ed)
+		clear(ed)
+		s.edBuf = ed[:0]
 	}
-	// for repeatable builds
-	// TODO(dmo): we can probably avoid this, visit order is consistent
-	slices.SortFunc(ed, func(a, b contentRecord) int {
-		return cmp.Or(cmp.Compare(a.vid, b.vid), cmp.Compare(a.c.ID, b.c.ID))
-	})
-
-	e.reestablishSSA(ed)
 
 	if s.f.Pass.Debug > ssa.RegDebug {
 		fmt.Printf("post shuffle %s\n", s.f.Name)
@@ -2438,62 +2606,91 @@ func (e *edgeState) reestablishSSA(exposedDownwards []contentRecord) {
 	}
 
 	// Collect all values that have multiple definitions and every use of them.
-	type homedValue struct {
-		orig *ssa.Value
-		loc  ssa.Location
-		uses []useSpec
-
-		// defs contain all final values of this <value, register> pair.
-		defs []*ssa.Value
-		// forceRename forces rename, even though there is only one definition.
-		// This is necessary when we've introduced a non-final value, that might
-		// have references outside the block.
-		forceRename bool
+	homedVals := e.s.homedVals[:0]
+	valsToHomed := e.s.valsToHomed
+	if valsToHomed == nil {
+		valsToHomed = make(map[idLoc]int)
+		e.s.valsToHomed = valsToHomed
+	} else {
+		clear(valsToHomed)
 	}
-	type idLoc struct {
-		id  ssa.ID
-		loc ssa.Location
-	}
-	var homedVals []*homedValue
-	valsToHomed := make(map[idLoc]*homedValue)
+	defer func() {
+		clear(valsToHomed)
+		for i := range homedVals {
+			clear(homedVals[i].uses)
+			clear(homedVals[i].defs)
+			homedVals[i].orig = nil
+			homedVals[i].loc = nil
+			homedVals[i].uses = homedVals[i].uses[:0]
+			homedVals[i].defs = homedVals[i].defs[:0]
+			homedVals[i].forceRename = false
+		}
+		e.s.homedVals = homedVals[:0]
+	}()
+	anyRename := false
 	for _, c := range exposedDownwards {
 		loc := f.GetHome(c.c.ID)
-		homed := valsToHomed[idLoc{c.vid, loc}]
-		if homed == nil {
-			homed = new(homedValue)
-			homed.orig = e.s.orig[c.vid]
-			homed.loc = loc
-			valsToHomed[idLoc{c.vid, loc}] = homed
-			homedVals = append(homedVals, homed)
+		idx, ok := valsToHomed[idLoc{c.vid, loc}]
+		if !ok {
+			idx = len(homedVals)
+			if idx < cap(homedVals) {
+				homedVals = homedVals[:idx+1]
+				homedVals[idx].orig = e.s.orig[c.vid]
+				homedVals[idx].loc = loc
+				homedVals[idx].uses = homedVals[idx].uses[:0]
+				homedVals[idx].defs = homedVals[idx].defs[:0]
+				homedVals[idx].forceRename = false
+			} else {
+				homedVals = append(homedVals, homedValue{
+					orig: e.s.orig[c.vid],
+					loc:  loc,
+				})
+			}
+			valsToHomed[idLoc{c.vid, loc}] = idx
 		}
+		homed := &homedVals[idx]
 		if c.final {
 			homed.defs = append(homed.defs, c.c)
+			if len(homed.defs) > 1 {
+				anyRename = true
+			}
 		} else {
 			homed.forceRename = true
+			anyRename = true
 		}
-		valsToHomed[idLoc{c.c.ID, loc}] = homed
+		valsToHomed[idLoc{c.c.ID, loc}] = idx
+	}
+	if !anyRename {
+		return
+	}
+
+	renameIDs := f.Cache.AllocBoolSlice(f.NumValues())
+	defer f.Cache.FreeBoolSlice(renameIDs)
+	for _, c := range exposedDownwards {
+		loc := f.GetHome(c.c.ID)
+		idx := valsToHomed[idLoc{c.vid, loc}]
+		homed := &homedVals[idx]
+		if len(homed.defs) > 1 || homed.forceRename {
+			renameIDs[c.vid] = true
+			renameIDs[c.c.ID] = true
+		}
 	}
 
 	// getHomed looks up which homedValue is applicable for an argument, found
 	// in either a value or in a blocks control.
 	getHomed := func(b *ssa.Block, v *ssa.Value, arg *ssa.Value) *homedValue {
-		// During the linear scan and shuffle, we always update any
-		// arguments according to our current view of the register
-		// state. This means that if we are referring to a value from
-		// within our own block, we know that it is valid.
-		//
-		// The one exception to this is phi nodes.
-		// Phis can refer to other phi nodes and themselves
-		// but we need to search the predecessors dominator
-		// tree ancestors to find the right value
+		if !renameIDs[arg.ID] {
+			return nil
+		}
 		if b == arg.Block && (v == nil || v.Op != ssaop.OpPhi) {
 			return nil
 		}
 		loc := f.GetHome(arg.ID)
-		homed := valsToHomed[idLoc{arg.ID, loc}]
-		if homed == nil {
+		idx, ok := valsToHomed[idLoc{arg.ID, loc}]
+		if !ok {
 			return nil
 		}
+		homed := &homedVals[idx]
 		// this homed value only ever has one definition, so don't bother renaming
 		if len(homed.defs) == 1 && !homed.forceRename {
 			return nil
@@ -2536,7 +2733,8 @@ func (e *edgeState) reestablishSSA(exposedDownwards []contentRecord) {
 	varDF := f.NewSparseSet(f.NumBlocks())
 	defer f.RetSparseSet(varDF)
 	sdom := f.Sdom()
-	for _, homed := range homedVals {
+	for hi := range homedVals {
+		homed := &homedVals[hi]
 		// so far, we've collected all downward exposed definitions and matched
 		// them with any uses. We might find that they are actually dead (no uses), or
 		// that only one downward exposed definition exists. In that case, we
@@ -2754,16 +2952,22 @@ func (u *useSpec) value() *ssa.Value {
 	panic("unreachable")
 }
 
+type edgeCacheSlot struct {
+	s      []*ssa.Value
+	inline [2]*ssa.Value
+}
+
 type edgeState struct {
 	s    *regAllocState
 	p, b *ssa.Block // edge goes from p->b.
 
 	// for each pre-regalloc value, a list of equivalent cached values
-	cache      map[ssa.ID][]*ssa.Value
-	cachedVals []ssa.ID // (superset of) keys of the above map, for deterministic iteration
+	cache      []edgeCacheSlot
+	cachedVals []ssa.ID // (superset of) non-empty indices of cache, for deterministic iteration
 
-	// map from location to the value it contains
-	contents map[ssa.Location]contentRecord
+	// map from location to the value it contains; registers use direct slice indexing
+	regContents   []contentRecord
+	stackContents map[ssa.Location]contentRecord
 
 	// desired destination locations
 	destinations []dstRecord
@@ -2796,6 +3000,21 @@ type dstRecord struct {
 	pos    src.XPos     // source position of use of this location
 }
 
+func (e *edgeState) getContent(loc ssa.Location) contentRecord {
+	if r, ok := loc.(*ssabase.Register); ok {
+		return e.regContents[r.Num]
+	}
+	return e.stackContents[loc]
+}
+
+func (e *edgeState) setContent(loc ssa.Location, cr contentRecord) {
+	if r, ok := loc.(*ssabase.Register); ok {
+		e.regContents[r.Num] = cr
+		return
+	}
+	e.stackContents[loc] = cr
+}
+
 // setup initializes the edge state for shuffling.
 func (e *edgeState) setup(idx int, srcReg []endReg, dstReg []startReg, stacklive []ssa.ID) {
 	if e.s.f.Pass.Debug > ssa.RegDebug {
@@ -2803,9 +3022,16 @@ func (e *edgeState) setup(idx int, srcReg []endReg, dstReg []startReg, stacklive
 	}
 
 	// Clear state.
-	clear(e.cache)
+	for _, vid := range e.cachedVals {
+		slot := &e.cache[vid]
+		clear(slot.s)
+		slot.s = nil
+	}
 	e.cachedVals = e.cachedVals[:0]
-	clear(e.contents)
+	clear(e.regContents)
+	if len(e.stackContents) > 0 {
+		clear(e.stackContents)
+	}
 	e.usedRegs = ssaop.RegMask{}
 	e.uniqueRegs = ssaop.RegMask{}
 	e.finalRegs = ssaop.RegMask{}
@@ -2853,7 +3079,7 @@ func (e *edgeState) setup(idx int, srcReg []endReg, dstReg []startReg, stacklive
 
 	if e.s.f.Pass.Debug > ssa.RegDebug {
 		for _, vid := range e.cachedVals {
-			a := e.cache[vid]
+			a := e.cache[vid].s
 			for _, c := range a {
 				fmt.Printf("src %s: v%d cache=%s\n", e.s.f.GetHome(c.ID), vid, c)
 			}
@@ -2912,8 +3138,9 @@ func (e *edgeState) process() {
 		// to be overwritten and the cycle to proceed.
 		d := dsts[0]
 		loc := d.loc
-		vid := e.contents[loc].vid
-		c := e.contents[loc].c
+		cr := e.getContent(loc)
+		vid := cr.vid
+		c := cr.c
 		r := e.findRegFor(c.Type)
 		if e.s.f.Pass.Debug > ssa.RegDebug {
 			fmt.Printf("breaking cycle with v%d in %s:%s\n", vid, loc, c)
@@ -2936,11 +3163,11 @@ func (e *edgeState) process() {
 // if progress was made.
 func (e *edgeState) processDest(loc ssa.Location, vid ssa.ID, splice **ssa.Value, pos src.XPos) bool {
 	pos = pos.WithNotStmt()
-	occupant := e.contents[loc]
+	occupant := e.getContent(loc)
 	if occupant.vid == vid {
 		// Value is already in the correct place.
 		cr := contentRecord{vid, occupant.c, true, pos}
-		e.contents[loc] = cr
+		e.setContent(loc, cr)
 		_, ok := e.exposedDownward[occupant.c]
 		if !ok {
 			e.exposedDownward[occupant.c] = cr
@@ -2955,7 +3182,7 @@ func (e *edgeState) processDest(loc ssa.Location, vid ssa.ID, splice **ssa.Value
 	}
 
 	// Check if we're allowed to clobber the destination location.
-	if len(e.cache[occupant.vid]) == 1 && !e.s.values[occupant.vid].Rematerializeable && !ssaop.OpcodeTable[e.s.orig[occupant.vid].Op].FixedReg {
+	if len(e.cache[occupant.vid].s) == 1 && !e.s.values[occupant.vid].Rematerializeable && !ssaop.OpcodeTable[e.s.orig[occupant.vid].Op].FixedReg {
 		// We can't overwrite the last copy
 		// of a value that needs to survive.
 		return false
@@ -2973,7 +3200,7 @@ func (e *edgeState) processDest(loc ssa.Location, vid ssa.ID, splice **ssa.Value
 		c = v
 		src = e.s.f.GetHome(v.ID)
 	} else {
-		for _, w := range e.cache[vid] {
+		for _, w := range e.cache[vid].s {
 			h := e.s.f.GetHome(w.ID)
 			if e.s.f.Pass.Debug > ssa.RegDebug {
 				fmt.Printf(" %s:%s", h, w)
@@ -3084,19 +3311,21 @@ func (e *edgeState) processDest(loc ssa.Location, vid ssa.ID, splice **ssa.Value
 func (e *edgeState) set(loc ssa.Location, vid ssa.ID, c *ssa.Value, final bool, pos src.XPos) {
 	e.s.f.SetHome(c, loc)
 	cr := contentRecord{vid, c, final, pos}
-	e.contents[loc] = cr
-	a := e.cache[vid]
+	e.setContent(loc, cr)
+	slot := &e.cache[vid]
+	a := slot.s
 	if final {
 		_, ok := e.exposedDownward[c]
 		if !ok {
 			e.exposedDownward[c] = cr
 		}
 	}
-	if len(a) == 0 {
+	if a == nil {
 		e.cachedVals = append(e.cachedVals, vid)
+		a = slot.inline[:0]
 	}
 	a = append(a, c)
-	e.cache[vid] = a
+	slot.s = a
 	if r, ok := loc.(*ssabase.Register); ok {
 		if e.usedRegs.HasReg(ssaop.Register(r.Num)) {
 			e.s.f.Fatalf("%v is already set (v%d/%v)", r, vid, c)
@@ -3127,7 +3356,7 @@ func (e *edgeState) set(loc ssa.Location, vid ssa.ID, c *ssa.Value, final bool, 
 
 // erase removes any user of loc.
 func (e *edgeState) erase(loc ssa.Location) {
-	cr := e.contents[loc]
+	cr := e.getContent(loc)
 	if cr.c == nil {
 		return
 	}
@@ -3150,17 +3379,20 @@ func (e *edgeState) erase(loc ssa.Location) {
 	}
 
 	// Remove c from the list of cached values.
-	a := e.cache[vid]
+	slot := &e.cache[vid]
+	a := slot.s
 	for i, c := range a {
 		if e.s.f.GetHome(c.ID) == loc {
 			if e.s.f.Pass.Debug > ssa.RegDebug {
 				fmt.Printf("v%d no longer available in %s:%s\n", vid, loc, c)
 			}
-			a[i], a = a[len(a)-1], a[:len(a)-1]
+			a[i] = a[len(a)-1]
+			a[len(a)-1] = nil
+			a = a[:len(a)-1]
 			break
 		}
 	}
-	e.cache[vid] = a
+	slot.s = a
 
 	// Update register masks.
 	if r, ok := loc.(*ssabase.Register); ok {
@@ -3208,7 +3440,7 @@ func (e *edgeState) findRegFor(typ *types.Type) ssa.Location {
 	// No register is available.
 	// Pick a register to spill.
 	for _, vid := range e.cachedVals {
-		a := e.cache[vid]
+		a := e.cache[vid].s
 		for _, c := range a {
 			if r, ok := e.s.f.GetHome(c.ID).(*ssabase.Register); ok && m.HasReg(ssaop.Register(r.Num)) {
 				if !c.Rematerializeable() {
@@ -3231,7 +3463,7 @@ func (e *edgeState) findRegFor(typ *types.Type) ssa.Location {
 
 	fmt.Printf("m:%d unique:%d final:%d rematerializable:%d\n", m, e.uniqueRegs, e.finalRegs, e.rematerializeableRegs)
 	for _, vid := range e.cachedVals {
-		a := e.cache[vid]
+		a := e.cache[vid].s
 		for _, c := range a {
 			fmt.Printf("v%d: %s %s\n", vid, c, e.s.f.GetHome(c.ID))
 		}
@@ -3257,11 +3489,23 @@ func (s *regAllocState) computeLive() {
 		return
 	}
 	po := f.Postorder()
-	s.live = make([][]liveInfo, f.NumBlocks())
-	s.desired = make([]desiredState, f.NumBlocks())
+	nb := f.NumBlocks()
+	if cap(s.liveBuf) < nb {
+		s.liveBuf = make([][]liveInfo, nb)
+	}
+	s.live = s.liveBuf[:nb]
+	if cap(s.desiredBuf) < nb {
+		s.desiredBuf = make([]desiredState, nb)
+	}
+	s.desired = s.desiredBuf[:nb]
+	for i := 0; i < nb; i++ {
+		s.live[i] = s.live[i][:0]
+		s.desired[i].reset()
+	}
 	s.loopnest = f.Loopnest()
 
-	rematIDs := make([]ssa.ID, 0, 64)
+	rematIDs := s.rematIDs[:0]
+	defer func() { s.rematIDs = rematIDs[:0] }()
 
 	live := f.NewSparseMapPos(f.NumValues())
 	defer f.RetSparseMapPos(live)
@@ -3578,7 +3822,10 @@ func (s *regAllocState) computeDesired() {
 		maxPreds = max(maxPreds, len(b.Preds))
 	}
 	// phiPrefs[i] collects desired registers for phi inputs coming from b.Preds[i].
-	phiPrefs := make([]desiredState, maxPreds)
+	if cap(s.phiPrefs) < maxPreds {
+		s.phiPrefs = make([]desiredState, maxPreds)
+	}
+	phiPrefs := s.phiPrefs[:maxPreds]
 	for {
 		changed := false
 		for _, b := range po {

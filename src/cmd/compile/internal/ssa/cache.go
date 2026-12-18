@@ -8,15 +8,16 @@ import (
 	"sort"
 
 	"cmd/internal/obj"
+	"cmd/internal/src"
 )
 
 // A Cache holds reusable compiler state.
 // It is intended to be re-used for multiple Func compilations.
 type Cache struct {
 	// Storage for low-numbered values and blocks.
-	values [2000]Value
+	values [4096]Value
 	blocks [200]Block
-	Locs   [2000]Location
+	Locs   [4096]Location
 
 	// Reusable stackAllocState.
 	// See stackalloc.go's {new,put}StackAllocState.
@@ -26,6 +27,16 @@ type Cache struct {
 
 	// Reusable regalloc state.
 	RegallocValues []ValState
+	RegAlloc       any // *ssacompile.regAllocState
+	LCA            any // *ssacompile.lcaRange
+	Prove          any // *ssacompile.factsTable
+	SlotCanon      any // *ssadebug.slotCanonicalizer
+	SSAGen         any // *ssagen.varMapCache
+	sdomStore      SparseTree
+	Endlines       []src.XPos
+	LineStarts     XPosMap
+	postorder      []*Block
+	postorderStack []blockAndIndex
 
 	ValueToProgAfter []*obj.Prog
 	DebugState       DebugState
@@ -49,4 +60,30 @@ func (c *Cache) Reset() {
 	// regalloc sets the length of c.regallocValues to whatever it may use,
 	// so clear according to length.
 	clear(c.RegallocValues)
+	if cap(c.Endlines) > 4096 {
+		c.Endlines = nil
+	}
+	c.LineStarts.Clear()
+	if len(c.LineStarts.large) > 0 || cap(c.LineStarts.entries) > 32 {
+		c.LineStarts = XPosMap{}
+	}
+	if len(c.postorder) > 0 {
+		if cap(c.postorder) > 4096 {
+			c.postorder = nil
+		} else {
+			clear(c.postorder)
+			c.postorder = c.postorder[:0]
+		}
+	}
+	if cap(c.postorderStack) > 4096 {
+		c.postorderStack = nil
+	}
+	if len(c.sdomStore) > 0 {
+		if cap(c.sdomStore) > 4096 {
+			c.sdomStore = nil
+		} else {
+			clear(c.sdomStore)
+			c.sdomStore = c.sdomStore[:0]
+		}
+	}
 }

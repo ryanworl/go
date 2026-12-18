@@ -88,9 +88,23 @@ func (fap fileAndPairs) Swap(i, j int) {
 // -d=ssa/number_lines/debug for information about why particular values are marked as statements.
 func numberLines(f *ssa.Func) {
 	po := f.Postorder()
-	endlines := make(map[ssa.ID]src.XPos)
-	ranges := make(map[int]ssa.LineRange)
+	nb := f.NumBlocks()
+	if cap(f.Cache.Endlines) < nb {
+		f.Cache.Endlines = make([]src.XPos, nb)
+	} else {
+		f.Cache.Endlines = f.Cache.Endlines[:nb]
+		clear(f.Cache.Endlines)
+	}
+	endlines := f.Cache.Endlines
+	var ranges map[int]ssa.LineRange
+	collectStats := f.Pass.Stats&1 != 0
+	if collectStats {
+		ranges = make(map[int]ssa.LineRange)
+	}
 	note := func(p src.XPos) {
+		if !collectStats {
+			return
+		}
 		line := uint32(p.Line())
 		i := int(p.FileIndex())
 		lp, found := ranges[i]
@@ -239,6 +253,6 @@ func numberLines(f *ssa.Func) {
 		}
 		f.LogStat("SUM_LINE_RANGE", total, "MAXMIN_LINE_RANGE", maxline-minline, "MAXFILE", maxfile, "NFILES", len(entries))
 	}
-	// cachedLineStarts is an empty sparse map for values that are included within ranges.
-	f.CachedLineStarts = ssa.NewXPosMap(ranges)
+	f.Cache.LineStarts.Clear()
+	f.CachedLineStarts = &f.Cache.LineStarts
 }

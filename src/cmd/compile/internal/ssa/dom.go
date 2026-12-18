@@ -10,13 +10,24 @@ func PostorderWithNumbering(f *Func, ponums []int32) []*Block {
 	seen := f.Cache.AllocBoolSlice(f.NumBlocks())
 	defer f.Cache.FreeBoolSlice(seen)
 
-	// result ordering
-	order := make([]*Block, 0, len(f.Blocks))
+	// result ordering (reuse f.Cache.postorder when called for f.postorder)
+	var order []*Block
+	if ponums == nil {
+		if cap(f.Cache.postorder) >= len(f.Blocks) {
+			order = f.Cache.postorder[:0]
+		} else {
+			order = make([]*Block, 0, len(f.Blocks))
+		}
+	} else {
+		order = make([]*Block, 0, len(f.Blocks))
+	}
 
 	// stack of blocks and next child to visit
-	// A constant bound allows this to be stack-allocated. 32 is
-	// enough to cover almost every postorderWithNumbering call.
-	s := make([]blockAndIndex, 0, 32)
+	var stackBuf [32]blockAndIndex
+	s := stackBuf[:0]
+	if len(f.Blocks) > 32 && cap(f.Cache.postorderStack) >= 32 {
+		s = f.Cache.postorderStack[:0]
+	}
 	s = append(s, blockAndIndex{b: f.Entry})
 	seen[f.Entry.ID] = true
 	for len(s) > 0 {
@@ -37,6 +48,13 @@ func PostorderWithNumbering(f *Func, ponums []int32) []*Block {
 			ponums[b.ID] = int32(len(order))
 		}
 		order = append(order, b)
+	}
+	if ponums == nil {
+		f.Cache.postorder = order
+	}
+	if cap(s) > 32 {
+		clear(s[:cap(s)])
+		f.Cache.postorderStack = s[:0]
 	}
 	return order
 }

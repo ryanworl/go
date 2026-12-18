@@ -16,6 +16,9 @@ import (
 // A Value can be moved to any block that
 // dominates all blocks in which it is used.
 func tighten(f *ssa.Func) {
+	if len(f.Blocks) <= 1 {
+		return
+	}
 	if base.Flag.N != 0 && len(f.Blocks) < 10000 {
 		// Skip the optimization in -N mode, except for huge functions.
 		// Too many values live across blocks can cause pathological
@@ -26,15 +29,7 @@ func tighten(f *ssa.Func) {
 	canMove := f.Cache.AllocBoolSlice(f.NumValues())
 	defer f.Cache.FreeBoolSlice(canMove)
 
-	// Compute the memory states of each block.
-	startMem := f.Cache.AllocValueSlice(f.NumBlocks())
-	defer f.Cache.FreeValueSlice(startMem)
-	endMem := f.Cache.AllocValueSlice(f.NumBlocks())
-	defer f.Cache.FreeValueSlice(endMem)
-	distinctArgs := f.NewSparseSet(f.NumValues())
-	defer f.RetSparseSet(distinctArgs)
-	memState(f, startMem, endMem)
-
+	anyMoveable := false
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
 			if v.Op.IsLoweredGetClosurePtr() {
@@ -54,27 +49,40 @@ func tighten(f *ssa.Func) {
 				// Nil checks need to stay in their block. See issue 72860.
 				continue
 			}
-			// Count distinct arguments which will need a register.
-			distinctArgs.Clear()
-
-			for _, a := range v.Args {
-				// SP and SB are special registers and have no effect on
-				// the allocation of general-purpose registers.
-				if a.NeedRegister() && a.Op != ssaop.OpSB && a.Op != ssaop.OpSP {
-					distinctArgs.Add(a.ID)
+			if !v.Type.IsFlags() {
+				// Count distinct arguments which will need a register; stop at 2.
+				var first ssa.ID
+				tooMany := false
+				for _, a := range v.Args {
+					// SP and SB are special registers and have no effect on
+					// the allocation of general-purpose registers.
+					if a.NeedRegister() && a.Op != ssaop.OpSB && a.Op != ssaop.OpSP {
+						if first == 0 {
+							first = a.ID
+						} else if first != a.ID {
+							tooMany = true
+							break
+						}
+					}
+				}
+				if tooMany {
+					continue
 				}
 			}
-
-			if distinctArgs.Size() >= 2 && !v.Type.IsFlags() {
-				// Don't move values with more than one input, as that may
-				// increase register pressure.
-				// We make an exception for flags, as we want flag generators
-				// moved next to uses (because we only have 1 flag register).
-				continue
-			}
 			canMove[v.ID] = true
+			anyMoveable = true
 		}
 	}
+	if !anyMoveable {
+		return
+	}
+
+	// Compute the memory states of each block.
+	startMem := f.Cache.AllocValueSlice(f.NumBlocks())
+	defer f.Cache.FreeValueSlice(startMem)
+	endMem := f.Cache.AllocValueSlice(f.NumBlocks())
+	defer f.Cache.FreeValueSlice(endMem)
+	memState(f, startMem, endMem)
 
 	// Build data structure for fast least-common-ancestor queries.
 	lca := makeLCArange(f)

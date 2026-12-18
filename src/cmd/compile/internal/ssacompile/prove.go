@@ -169,7 +169,7 @@ type factsTable struct {
 	// additions maps a base Value ID to a linked list of known additions.
 	// additions[w.ID] is the list of known values v such that v = w + delta,
 	// where delta is a constant.
-	additions      map[ssa.ID]*constDeltaAdd
+	additions      []*constDeltaAdd
 	additionsStack []ssa.ID       // undo stack
 	additionCache  *constDeltaAdd // free list
 
@@ -178,7 +178,7 @@ type factsTable struct {
 	// We do not record transitive orderings. Only explicitly learned
 	// orderings are recorded. Transitive orderings can be obtained
 	// by walking along the individual orderings.
-	orderings map[ssa.ID]*ordering
+	orderings []*ordering
 	// stack of IDs which have had an entry added in orderings.
 	// In addition, ID==0 are checkpoint markers.
 	orderingsStack []ssa.ID
@@ -203,21 +203,95 @@ type factsTable struct {
 // and restoring factsTable.
 var checkpointBound = limitFact{}
 
+func (ft *factsTable) getOrdering(id ssa.ID) *ordering {
+	if int(id) < len(ft.orderings) {
+		return ft.orderings[id]
+	}
+	return nil
+}
+
+func (ft *factsTable) pushOrdering(id ssa.ID, o *ordering) {
+	if int(id) >= len(ft.orderings) {
+		newLen := max(int(id)+1, len(ft.orderings)*2)
+		if cap(ft.orderings) >= newLen {
+			ft.orderings = ft.orderings[:newLen]
+		} else {
+			ns := make([]*ordering, newLen)
+			copy(ns, ft.orderings)
+			ft.orderings = ns
+		}
+	}
+	o.next = ft.orderings[id]
+	ft.orderings[id] = o
+	ft.orderingsStack = append(ft.orderingsStack, id)
+}
+
+func (ft *factsTable) getAddition(id ssa.ID) *constDeltaAdd {
+	if int(id) < len(ft.additions) {
+		return ft.additions[id]
+	}
+	return nil
+}
+
+func (ft *factsTable) pushAddition(id ssa.ID, a *constDeltaAdd) {
+	if int(id) >= len(ft.additions) {
+		newLen := max(int(id)+1, len(ft.additions)*2)
+		if cap(ft.additions) >= newLen {
+			ft.additions = ft.additions[:newLen]
+		} else {
+			ns := make([]*constDeltaAdd, newLen)
+			copy(ns, ft.additions)
+			ft.additions = ns
+		}
+	}
+	a.next = ft.additions[id]
+	ft.additions[id] = a
+	ft.additionsStack = append(ft.additionsStack, id)
+}
+
 func newFactsTable(f *ssa.Func) *factsTable {
-	ft := &factsTable{}
+	var ft *factsTable
+	if cached, ok := f.Cache.Prove.(*factsTable); ok && cached != nil {
+		ft = cached
+		ft.unsat = false
+		ft.unsatDepth = 0
+		ft.additionsStack = ft.additionsStack[:0]
+		ft.orderingsStack = ft.orderingsStack[:0]
+		ft.limitStack = ft.limitStack[:4]
+		clear(ft.limitStack)
+		if len(ft.lens) > 0 {
+			clear(ft.lens)
+		}
+		if len(ft.caps) > 0 {
+			clear(ft.caps)
+		}
+		ft.reusedTopoSortIDsToBlockIndexes = nil
+	} else {
+		ft = &factsTable{
+			additionsStack: make([]ssa.ID, 0, 64),
+			limitStack:     make([]limitFact, 4),
+		}
+	}
+	nv := f.NumValues()
+	if cap(ft.additions) >= nv {
+		ft.additions = ft.additions[:nv]
+	} else {
+		ft.additions = make([]*constDeltaAdd, nv)
+	}
+	if cap(ft.orderings) >= nv {
+		ft.orderings = ft.orderings[:nv]
+	} else {
+		ft.orderings = make([]*ordering, nv)
+	}
 	ft.orderS = f.NewPoset()
 	ft.orderU = f.NewPoset()
-	ft.additions = make(map[ssa.ID]*constDeltaAdd)
-	ft.additionsStack = make([]ssa.ID, 0, 64)
-	ft.orderings = make(map[ssa.ID]*ordering)
-	ft.limits = f.Cache.AllocLimitSlice(f.NumValues())
+	ft.limits = f.Cache.AllocLimitSlice(nv)
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
 			ft.limits[v.ID] = ssa.InitLimit(v)
 		}
 	}
-	ft.limitStack = make([]limitFact, 4)
-	ft.recurseCheck = f.Cache.AllocBoolSlice(f.NumValues())
+	ft.recurseCheck = f.Cache.AllocBoolSlice(nv)
 	return ft
 }
 
@@ -338,7 +412,7 @@ func (ft *factsTable) newLimit(v *ssa.Value, newLim ssa.Limit) {
 	// that we know are ordered with respect to this one.
 	// Note overflow/underflow in the arithmetic below is ok,
 	// it will just lead to imprecision (undetected unsatisfiability).
-	for o := ft.orderings[v.ID]; o != nil; o = o.next {
+	for o := ft.getOrdering(v.ID); o != nil; o = o.next {
 		switch o.d {
 		case signed:
 			switch o.r {
@@ -493,9 +567,7 @@ func (ft *factsTable) addOrdering(v, w *ssa.Value, d domain, r relation) {
 	o.w = w
 	o.d = d
 	o.r = r
-	o.next = ft.orderings[v.ID]
-	ft.orderings[v.ID] = o
-	ft.orderingsStack = append(ft.orderingsStack, v.ID)
+	ft.pushOrdering(v.ID, o)
 }
 
 // update updates the set of relations between v and w in domain d
@@ -552,7 +624,7 @@ func (ft *factsTable) update(parent *ssa.Block, v, w *ssa.Value, d domain, r rel
 		}
 	}
 	if d == boolean || d == pointer {
-		for o := ft.orderings[v.ID]; o != nil; o = o.next {
+		for o := ft.getOrdering(v.ID); o != nil; o = o.next {
 			if o.d == d && o.w == w {
 				// We already know a relationship between v and w.
 				// Either it is a duplicate, or it is a contradiction,
@@ -1027,6 +1099,18 @@ func (ft *factsTable) cleanup(f *ssa.Func) {
 	f.Cache.FreeBoolSlice(ft.recurseCheck)
 	if cap(ft.reusedTopoSortIDsToBlockIndexes) > 0 {
 		f.Cache.FreeUintSlice(ft.reusedTopoSortIDsToBlockIndexes)
+		ft.reusedTopoSortIDsToBlockIndexes = nil
+	}
+	ft.orderS = nil
+	ft.orderU = nil
+	ft.limits = nil
+	ft.recurseCheck = nil
+	if cap(ft.additions) <= 4096 && cap(ft.orderings) <= 4096 {
+		clear(ft.additions)
+		clear(ft.orderings)
+		f.Cache.Prove = ft
+	} else {
+		f.Cache.Prove = nil
 	}
 }
 
@@ -1599,7 +1683,7 @@ func (ft *factsTable) detectSliceLenRelation(v *ssa.Value) {
 	}
 	slice := v.Args[0].Args[0]
 
-	for o := ft.orderings[index.ID]; o != nil; o = o.next {
+	for o := ft.getOrdering(index.ID); o != nil; o = o.next {
 		if o.d != signed {
 			continue
 		}
@@ -1958,7 +2042,7 @@ func checkForChunkedIndexBounds(ft *factsTable, b *ssa.Block, index, bound *ssa.
 	// && K >=/> delta         <==== checked below
 	// then v > w
 	// example: i <=/< len - 4/3 means i+{0,1,2,3} are legal indices
-	for o := ft.orderings[i.ID]; o != nil; o = o.next {
+	for o := ft.getOrdering(i.ID); o != nil; o = o.next {
 		if o.d != signed {
 			continue
 		}
@@ -2769,9 +2853,7 @@ func (ft *factsTable) recordAddition(w *ssa.Value, v *ssa.Value, delta int64, d 
 	a.v = v
 	a.delta = delta
 	a.d = d
-	a.next = ft.additions[w.ID]
-	ft.additions[w.ID] = a
-	ft.additionsStack = append(ft.additionsStack, w.ID)
+	ft.pushAddition(w.ID, a)
 }
 
 // compareConstDelta tries to add a relation between v1 = w + delta1 and v2 = w + delta2.
@@ -2799,7 +2881,7 @@ func (ft *factsTable) compareConstDelta(b *ssa.Block, v1 *ssa.Value) {
 		maxDelta := int64(math.MinInt64)
 		minDelta := int64(math.MaxInt64)
 
-		for a := ft.additions[w.ID]; a != nil; a = a.next {
+		for a := ft.getAddition(w.ID); a != nil; a = a.next {
 			if a.d != d {
 				continue
 			}

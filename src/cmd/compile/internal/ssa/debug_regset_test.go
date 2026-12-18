@@ -7,7 +7,6 @@ package ssa
 import (
 	"testing"
 
-	"cmd/compile/internal/abt"
 	"cmd/compile/internal/ssa/ssaop"
 )
 
@@ -39,8 +38,8 @@ func TestVarLocHighRegister(t *testing.T) {
 		t.Errorf("RemoveReg(%d) = %v", hi, got)
 	}
 
-	var live abt.T[*liveSlot]
-	live.Insert(0, &liveSlot{both})
+	var live slotSet
+	live.Insert(0, both)
 	state := StateAtPC{slots: make([]VarLoc, 1), registers: make([][]SlotID, hi+1)}
 	state.reset(live)
 	for _, r := range []int{lo, hi} {
