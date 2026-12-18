@@ -2,10 +2,11 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+//go:build amd64 || arm64 || 386 || arm || loong64 || riscv64 || ppc64le || wasm
+
 package flate
 
-// This file contains functions for loading and storing integers in little endian format.
-// These can be replaced with unsafe versions if deemed necessary.
+import "unsafe"
 
 type indexer interface {
 	int | int8 | int16 | int32 | int64 | uint | uint8 | uint16 | uint32 | uint64
@@ -18,22 +19,18 @@ func loadLE8[I indexer](b []byte, i I) byte {
 
 // loadLE32 will load from b at index i.
 func loadLE32[I indexer](b []byte, i I) uint32 {
-	// Reslicing and then checking a single index compiles to exactly two
-	// bounds checks and a single 4-byte load. Slicing to b[i:i+4] would
-	// leave the compiler unable to prove the resulting length, costing an
-	// additional bounds check per byte.
-	b = b[i:]
-	_ = b[3] // bounds check hint to compiler; see golang.org/issue/14808
-	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
+	if uint(len(b)) < 4 || uint(i) > uint(len(b)-4) {
+		_ = b[len(b)]
+	}
+	return *(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(b)), uint(i)))
 }
 
 // loadLE64 will load from b at index i.
 func loadLE64[I indexer](b []byte, i I) uint64 {
-	// See loadLE32 for why the load is structured this way.
-	b = b[i:]
-	_ = b[7] // bounds check hint to compiler; see golang.org/issue/14808
-	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
-		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
+	if uint(len(b)) < 8 || uint(i) > uint(len(b)-8) {
+		_ = b[len(b)]
+	}
+	return *(*uint64)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(b)), uint(i)))
 }
 
 // storeLE64 will store v at start of b.
@@ -47,4 +44,10 @@ func storeLE64(b []byte, v uint64) {
 	b[5] = byte(v >> 40)
 	b[6] = byte(v >> 48)
 	b[7] = byte(v >> 56)
+}
+
+// storeLE64Buf stores v into w.bytes at uint8 offset n.
+// Since len(*b) >= 256+7 = 263 and n <= 255, n+8 <= len(*b) always holds.
+func storeLE64Buf(b *[(bufferFlushSize + 7 + 8 + 7) &^ 7]byte, n uint8, v uint64) {
+	*(*uint64)(unsafe.Add(unsafe.Pointer(&b[0]), uint(n))) = v
 }

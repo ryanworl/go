@@ -824,7 +824,7 @@ func (w *huffmanBitWriter) writeTokens(tokens []token, lenCodes, offCodes []hcod
 	bits, nbits, nbytes := w.bits, w.nbits, w.nbytes
 
 	// Flush whole bytes, so that nbits <= 7 when entering the loop below.
-	storeLE64(w.bytes[nbytes:], bits)
+	storeLE64Buf(&w.bytes, nbytes, bits)
 	nbytes += nbits >> 3
 	bits >>= nbits & 56
 	nbits &= 7
@@ -843,45 +843,54 @@ func (w *huffmanBitWriter) writeTokens(tokens []token, lenCodes, offCodes []hcod
 	// can be added to the 64-bit accumulator without an intermediate flush.
 	// Unconditionally storing 8 bytes and advancing by the number of
 	// whole bytes avoids a poorly predicted branch per token.
-	for i := 0; i < len(tokens); i++ {
-		t := tokens[i]
-		if t < 256 {
-			c := lits[t]
-			bits |= c.code64() << (nbits & 63)
-			nbits += c.len()
-			// Add up to two more literals before flushing.
-			if i+1 < len(tokens) && tokens[i+1] < 256 {
-				i++
-				c := lits[tokens[i]]
+	ntok := uint(len(tokens))
+	buf := &w.bytes
+	for i := uint(0); i < ntok; {
+		for i < ntok && nbytes < bufferFlushSize {
+			t := tokens[i]
+			i++
+			if t < 256 {
+				c := lits[t]
 				bits |= c.code64() << (nbits & 63)
 				nbits += c.len()
-				if i+1 < len(tokens) && tokens[i+1] < 256 {
-					i++
-					c := lits[tokens[i]]
-					bits |= c.code64() << (nbits & 63)
-					nbits += c.len()
+				// Add up to two more literals before flushing.
+				if i < ntok {
+					if t2 := tokens[i]; t2 < 256 {
+						i++
+						c := lits[t2]
+						bits |= c.code64() << (nbits & 63)
+						nbits += c.len()
+						if i < ntok {
+							if t3 := tokens[i]; t3 < 256 {
+								i++
+								c := lits[t3]
+								bits |= c.code64() << (nbits & 63)
+								nbits += c.len()
+							}
+						}
+					}
 				}
-			}
-		} else {
-			// Write the length code and its extra bits as one unit.
-			lc := lengthCombined[t.length()]
-			c := lengths[lc&31]
-			bits |= (c.code64() | uint64(lc>>8)<<(c.len()&63)) << (nbits & 63)
-			nbits += c.len() + uint8(lc>>5)&7
+			} else {
+				// Write the length code and its extra bits as one unit.
+				lc := lengthCombined[t.length()]
+				c := lengths[lc&31]
+				bits |= (c.code64() | uint64(lc>>8)<<(c.len()&63)) << (nbits & 63)
+				nbits += c.len() + uint8(lc>>5)&7
 
-			// Write the offset code and its extra bits as one unit.
-			offset := t.offset()
-			offCode := (offset >> 16) & 31
-			c = offs[offCode]
-			offComb := offsetCombined[offCode]
-			extra := (offset - (offComb >> 8)) & matchOffsetOnlyMask
-			bits |= (c.code64() | uint64(extra)<<(c.len()&63)) << (nbits & 63)
-			nbits += c.len() + uint8(offComb)
+				// Write the offset code and its extra bits as one unit.
+				offset := t.offset()
+				offCode := (offset >> 16) & 31
+				c = offs[offCode]
+				offComb := offsetCombined[offCode]
+				extra := (offset - (offComb >> 8)) & matchOffsetOnlyMask
+				bits |= (c.code64() | uint64(extra)<<(c.len()&63)) << (nbits & 63)
+				nbits += c.len() + uint8(offComb)
+			}
+			storeLE64Buf(buf, nbytes, bits)
+			nbytes += nbits >> 3
+			bits >>= nbits & 56
+			nbits &= 7
 		}
-		storeLE64(w.bytes[nbytes:], bits)
-		nbytes += nbits >> 3
-		bits >>= nbits & 56
-		nbits &= 7
 		if nbytes >= bufferFlushSize {
 			if w.err != nil {
 				nbytes = 0

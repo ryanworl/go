@@ -4,6 +4,8 @@
 
 package flate
 
+import "math/bits"
+
 // Level 1 uses a single small table with 5 byte hashes.
 type fastEncL1 struct {
 	fastGen
@@ -57,6 +59,7 @@ func (e *fastEncL1) encode(dst *tokens, src []byte) {
 	// lets us use a fast path for emitLiterals in the main loop, while we are
 	// looking for copies.
 	sLimit := int32(len(src) - inputMargin)
+	cur := e.cur
 
 	cv := loadLE64(src, s)
 
@@ -76,11 +79,11 @@ func (e *fastEncL1) encode(dst *tokens, src []byte) {
 			}
 
 			now := loadLE64(src, nextS)
-			e.table[nextHash] = tableEntry{offset: s + e.cur}
+			e.table[nextHash] = tableEntry{offset: s + cur}
 			nextHash = hashLen(now, tableBits, hashBytes)
-			t = candidate.offset - e.cur
+			t = candidate.offset - cur
 			if s-t < maxMatchOffset && uint32(cv) == loadLE32(src, t) {
-				e.table[nextHash] = tableEntry{offset: nextS + e.cur}
+				e.table[nextHash] = tableEntry{offset: nextS + cur}
 				break
 			}
 
@@ -90,11 +93,11 @@ func (e *fastEncL1) encode(dst *tokens, src []byte) {
 			nextS++
 			candidate = e.table[nextHash]
 			now >>= 8
-			e.table[nextHash] = tableEntry{offset: s + e.cur}
+			e.table[nextHash] = tableEntry{offset: s + cur}
 
-			t = candidate.offset - e.cur
+			t = candidate.offset - cur
 			if s-t < maxMatchOffset && uint32(cv) == loadLE32(src, t) {
-				e.table[nextHash] = tableEntry{offset: nextS + e.cur}
+				e.table[nextHash] = tableEntry{offset: nextS + cur}
 				break
 			}
 			cv = now
@@ -109,7 +112,17 @@ func (e *fastEncL1) encode(dst *tokens, src []byte) {
 			// literal bytes prior to s.
 
 			// Extend the 4-byte match as long as possible.
-			l := e.matchLenLong(int(s+4), int(t+4), src) + 4
+			// Fast-path short matches (4..11 bytes) inline without slicing or calling matchLen.
+			var l int32
+			if int(s)+12 <= len(src) {
+				if diff := loadLE64(src, s+4) ^ loadLE64(src, t+4); diff != 0 {
+					l = int32(bits.TrailingZeros64(diff)>>3) + 4
+				} else {
+					l = e.matchLenLong(int(s+12), int(t+12), src) + 12
+				}
+			} else {
+				l = e.matchLenLong(int(s+4), int(t+4), src) + 4
+			}
 
 			// Extend backwards
 			for t > 0 && s > nextEmit && loadLE8(src, t-1) == loadLE8(src, s-1) {
@@ -118,11 +131,13 @@ func (e *fastEncL1) encode(dst *tokens, src []byte) {
 				l++
 			}
 			if nextEmit < s {
+				n := dst.n
 				for _, v := range src[nextEmit:s] {
-					dst.tokens[dst.n] = token(v)
+					dst.tokens[n] = token(v)
 					dst.litHist[v]++
-					dst.n++
+					n++
 				}
+				dst.n = n
 			}
 
 			// Save the match found. Same as 'dst.AddMatchLong(l, uint32(s-t-baseMatchOffset))'
@@ -167,7 +182,7 @@ func (e *fastEncL1) encode(dst *tokens, src []byte) {
 			// are faster as one load64 call (with some shifts) instead of
 			// three load32 calls.
 			x := loadLE64(src, s-2)
-			o := e.cur + s - 2
+			o := cur + s - 2
 			prevHash := hashLen(x, tableBits, hashBytes)
 			e.table[prevHash] = tableEntry{offset: o}
 			x >>= 16
@@ -175,7 +190,7 @@ func (e *fastEncL1) encode(dst *tokens, src []byte) {
 			candidate = e.table[currHash]
 			e.table[currHash] = tableEntry{offset: o + 2}
 
-			t = candidate.offset - e.cur
+			t = candidate.offset - cur
 			if s-t > maxMatchOffset || uint32(x) != loadLE32(src, t) {
 				cv = x >> 8
 				s++

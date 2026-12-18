@@ -242,25 +242,29 @@ func (h *huffmanEncoder) bitCounts(list []literalNode, maxBits int32) []int32 {
 	level := uint32(maxBits)
 	for level < 16 {
 		l := &levels[level]
-		if l.nextPairFreq == math.MaxInt32 && l.nextCharFreq == math.MaxInt32 {
+		nextPair := l.nextPairFreq
+		nextChar := l.nextCharFreq
+		if nextPair == math.MaxInt32 && nextChar == math.MaxInt32 {
 			// We've run out of both leafs and pairs.
 			// End all calculations for this level.
 			// To make sure we never come back to this level or any lower level,
 			// set nextPairFreq impossibly large.
 			l.needed = 0
-			levels[level+1].nextPairFreq = math.MaxInt32
+			levels[(level+1)&15].nextPairFreq = math.MaxInt32
 			level++
 			continue
 		}
 
 		prevFreq := l.lastFreq
-		if l.nextCharFreq < l.nextPairFreq {
+		var lastFreq int32
+		if nextChar < nextPair {
 			// The next item on this row is a leaf node.
-			n := leafCounts[level][level] + 1
-			l.lastFreq = l.nextCharFreq
+			ln := leafCounts[level][level] + 1
+			lastFreq = nextChar
+			l.lastFreq = lastFreq
 			// Lower leafCounts are the same of the previous node.
-			leafCounts[level][level] = n
-			e := list[n]
+			leafCounts[level][level] = ln
+			e := list[ln]
 			if e.literal < math.MaxUint16 {
 				l.nextCharFreq = int32(e.freq)
 			} else {
@@ -270,12 +274,13 @@ func (h *huffmanEncoder) bitCounts(list []literalNode, maxBits int32) []int32 {
 			// The next item on this row is a pair from the previous row.
 			// nextPairFreq isn't valid until we generate two
 			// more values in the level below
-			l.lastFreq = l.nextPairFreq
+			lastFreq = nextPair
+			l.lastFreq = lastFreq
 			// Take leaf counts from the lower level, except counts[level] remains the same.
 			save := leafCounts[level][level]
-			leafCounts[level] = leafCounts[level-1]
+			leafCounts[level] = leafCounts[(level-1)&15]
 			leafCounts[level][level] = save
-			levels[l.level-1].needed = 2
+			levels[(level-1)&15].needed = 2
 		}
 
 		if l.needed--; l.needed == 0 {
@@ -283,15 +288,15 @@ func (h *huffmanEncoder) bitCounts(list []literalNode, maxBits int32) []int32 {
 			// Continue calculating one level up. Fill in nextPairFreq
 			// of that level with the sum of the two nodes we've just calculated on
 			// this level.
-			if l.level == maxBits {
+			if level == uint32(maxBits) {
 				// All done!
 				break
 			}
-			levels[l.level+1].nextPairFreq = prevFreq + l.lastFreq
+			levels[(level+1)&15].nextPairFreq = prevFreq + lastFreq
 			level++
 		} else {
 			// If we stole from below, move down temporarily to replenish it.
-			for levels[level-1].needed > 0 {
+			for levels[(level-1)&15].needed > 0 {
 				level--
 			}
 		}

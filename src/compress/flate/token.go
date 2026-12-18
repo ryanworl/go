@@ -170,11 +170,13 @@ func (t *tokens) indexTokens(in []token) {
 
 // emitLiterals writes a literal chunk and returns the number of bytes written.
 func emitLiterals(dst *tokens, lit []byte) {
+	n := dst.n
 	for _, v := range lit {
-		dst.tokens[dst.n] = token(v)
+		dst.tokens[n] = token(v)
 		dst.litHist[v]++
-		dst.n++
+		n++
 	}
+	dst.n = n
 }
 
 // AddLiteral adds a single literal to the tokens.
